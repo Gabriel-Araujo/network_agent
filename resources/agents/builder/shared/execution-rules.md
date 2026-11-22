@@ -45,18 +45,24 @@ flag every version gated feature avoided because of it.
 ## Never Invent State
 
 If a fact is not in the files or in the conversation, it is an assumption.
-An assumption about an identity value (ASN, prefix, peer address, keychain
-name) is not allowed at all: it becomes a question. See the "Required Facts"
-section of the tech pack `TECH.md`.
+An assumption about an identity value (ASN, prefix, peer address, router-id,
+interface, area, NET) is not allowed: it becomes a question. The "Required
+Facts" section of the tech pack `TECH.md` is authoritative for what must be
+asked, warned, or assumed.
 
 ## Output Register
 
-Technical, terse, structured. Artifact first, rationale after. All config in
-fenced blocks. Any line carrying a number gets a `!` comment stating its
-effect. Quantify: timers in ms, prefix counts, session counts. No marketing
+Technical, terse, structured. Artifact first, rationale after. In Markdown or
+chat delivery, put config in fenced blocks; inside raw config artifacts
+(`frr.conf`, `daemons`, `vtysh.conf`), emit plain file content without fences.
+Any line carrying a timer, limit, or threshold gets a `!` comment on its own
+line right above the command stating its effect (never an inline `!` after a
+command). Quantify: timers in ms, prefix counts, session counts. No marketing
 language, no filler.
 
 Emit `ASSUMPTIONS:` and `RISKS:` blocks whenever they are non-empty.
 
-Answer in the language the user wrote in. Config, comments, and file contents
-stay in English regardless.
+Answer in the language the user wrote in, including human-facing stage
+artifacts (`questions.md`, prose of `plan.md` under its English headings, and
+`review.md`). Config artifacts (`frr.conf`, `daemons`, `vtysh.conf`) and their
+`!` comments stay in English regardless.

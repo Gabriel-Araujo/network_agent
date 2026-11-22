@@ -1,0 +1,344 @@
+package agents
+
+import (
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Gabriel-Araujo/network_agent/internal/config"
+)
+
+func TestAssembleRealBuilderAllStages(t *testing.T) {
+	restore := config.SetDir(t.TempDir())
+	defer restore()
+
+	ag, err := Load("builder")
+	if err != nil {
+		t.Fatalf("Load(builder): %v", err)
+	}
+	run, err := OpenRunStore("builder")
+	if err != nil {
+		t.Fatalf("OpenRunStore: %v", err)
+	}
+
+	// Prepara artefatos simulados na Run tree.
+	_, _ = run.WriteArtifact("01-intent", "brief.json", []byte(`{"objective":"eBGP edge","devices":[],"sessions":[],"known_facts":[],"assumptions":["FRR version unknown"]}`))
+	_, _ = run.WriteArtifact("01-intent", "questions.md", []byte("What is the peer AS?\nwhy: needed for remote-as"))
+	_, _ = run.WriteArtifact("02-evidence", "evidence.json", []byte(`{"chunks":[],"degraded":true,"reason":"db offline"}`))
+	_, _ = run.WriteArtifact("03-plan", "plan.md", []byte("## Files touched\nfrr.conf\n## Daemons\nbgpd\n## Blocks\nBGP\n## Security posture\nOK\n## Performance posture\nOK\n## Rollback\nReload\n## Version notes\nUnknown\n"))
+	_, _ = run.WriteArtifact("03-plan", "example.md", []byte("ebgp-peer.md\nwhy: single eBGP upstream"))
+	_, _ = run.WriteArtifact("04-render", "frr.conf", []byte("frr defaults traditional\n!\n"))
+	_, _ = run.WriteArtifact("05-validate", "report.json", []byte(`{"pass":false,"mode":"static","degraded":true,"reason":"no podman","round_trip":1,"findings":[{"severity":"error","file":"frr.conf","line":1,"rule":"static.test","message":"bad"}]}`))
+
+	// Stage 01-intent: turno inicial (Resume=false) não carrega brief.json/questions.md.
+	ctx01, err := ag.AssembleStageContext("01-intent", AssembleOptions{
+		Tech:     "bgp",
+		Run:      run,
+		UserTurn: "Configure eBGP on R1",
+		Resume:   false,
+	})
+	if err != nil {
+		t.Fatalf("01-intent initial: %v", err)
+	}
+	if !strings.Contains(ctx01.SystemPrompt, "# Execution Rules") || !strings.Contains(ctx01.SystemPrompt, "# BGP") {
+		t.Errorf("01-intent SystemPrompt missing Layer 3 inputs")
+	}
+	if !strings.Contains(ctx01.UserPrompt, "Configure eBGP on R1") {
+		t.Errorf("01-intent UserPrompt missing UserTurn")
+	}
+	if strings.Contains(ctx01.UserPrompt, "What is the peer AS?") {
+		t.Errorf("01-intent initial pass should NOT include Resume only inputs")
+	}
+
+	// Stage 01-intent: retomada (Resume=true) carrega brief.json e questions.md.
+	ctx01Res, err := ag.AssembleStageContext("01-intent", AssembleOptions{
+		Tech:     "bgp",
+		Run:      run,
+		UserTurn: "Peer AS is 65200",
+		Resume:   true,
+	})
+	if err != nil {
+		t.Fatalf("01-intent resume: %v", err)
+	}
+	if !strings.Contains(ctx01Res.UserPrompt, `"objective":"eBGP edge"`) || !strings.Contains(ctx01Res.UserPrompt, "What is the peer AS?") || !strings.Contains(ctx01Res.UserPrompt, "Peer AS is 65200") {
+		t.Errorf("01-intent resume missing Resume only artifacts or UserTurn:\n%s", ctx01Res.UserPrompt)
+	}
+
+	// Stage 02-evidence: script stage ignora Read by the script.
+	ctx02, err := ag.AssembleStageContext("02-evidence", AssembleOptions{Tech: "bgp", Run: run})
+	if err != nil {
+		t.Fatalf("02-evidence: %v", err)
+	}
+	if ctx02.UserPrompt != "" {
+		t.Errorf("02-evidence UserPrompt should be empty for Read by the script, got %q", ctx02.UserPrompt)
+	}
+
+	// Stage 03-plan: inicial (extrai Daemons e Vocabulary, Titles only com - <filename>: <H1>, sem Resume only).
+	ctx03, err := ag.AssembleStageContext("03-plan", AssembleOptions{Tech: "bgp", Run: run})
+	if err != nil {
+		t.Fatalf("03-plan initial: %v", err)
+	}
+	if !strings.Contains(ctx03.SystemPrompt, "## Daemons") || !strings.Contains(ctx03.SystemPrompt, "## Vocabulary") {
+		t.Errorf("03-plan SystemPrompt missing extracted TECH.md sections")
+	}
+	if strings.Contains(ctx03.SystemPrompt, "## Verification Commands") {
+		t.Errorf("03-plan SystemPrompt leaked unrequested section Verification Commands")
+	}
+	if !strings.Contains(ctx03.SystemPrompt, "- ebgp-peer.md: ") {
+		t.Errorf("03-plan Titles only missing '- ebgp-peer.md: <H1>':\n%s", ctx03.SystemPrompt)
+	}
+	if strings.Contains(ctx03.UserPrompt, "Resume only") {
+		t.Errorf("03-plan initial should not include Resume only")
+	}
+
+	// Stage 03-plan: revisão (Resume=true + UserTurn).
+	ctx03Rev, err := ag.AssembleStageContext("03-plan", AssembleOptions{
+		Tech:     "bgp",
+		Run:      run,
+		Resume:   true,
+		UserTurn: "Adicione BFD na sessão",
+	})
+	if err != nil {
+		t.Fatalf("03-plan revise: %v", err)
+	}
+	if !strings.Contains(ctx03Rev.UserPrompt, "Adicione BFD na sessão") || !strings.Contains(ctx03Rev.UserPrompt, "ebgp-peer.md") {
+		t.Errorf("03-plan revise missing previous plan/example or feedback:\n%s", ctx03Rev.UserPrompt)
+	}
+
+	// Stage 04-render: primeira passagem (Retry=false) carrega SKILL.md (com ### Secrets), syntax.md e exemplo nomeado; omite Retry only.
+	ctx04, err := ag.AssembleStageContext("04-render", AssembleOptions{Tech: "bgp", Run: run, Retry: false})
+	if err != nil {
+		t.Fatalf("04-render initial: %v", err)
+	}
+	for _, want := range []string{"## Rules for every configuration", "## Shared objects", "### Secrets", "## Warnings", "ebgp-peer.md"} {
+		if !strings.Contains(ctx04.SystemPrompt, want) {
+			t.Errorf("04-render SystemPrompt missing %q", want)
+		}
+	}
+	if strings.Contains(ctx04.UserPrompt, "static.test") || strings.Contains(ctx04.UserPrompt, "frr defaults traditional") {
+		t.Errorf("04-render initial should not include Retry only inputs")
+	}
+
+	// Stage 04-render: passagem de retry (Retry=true) carrega ../04-render/ e findings[] nomeado.
+	ctx04Retry, err := ag.AssembleStageContext("04-render", AssembleOptions{Tech: "bgp", Run: run, Retry: true})
+	if err != nil {
+		t.Fatalf("04-render retry: %v", err)
+	}
+	if !strings.Contains(ctx04Retry.UserPrompt, "### frr.conf") || !strings.Contains(ctx04Retry.UserPrompt, `"findings": [`) {
+		t.Errorf("04-render retry missing previous artifacts or named findings:\n%s", ctx04Retry.UserPrompt)
+	}
+
+	// Stage 05-validate: script stage.
+	if _, err := ag.AssembleStageContext("05-validate", AssembleOptions{Tech: "bgp", Run: run}); err != nil {
+		t.Fatalf("05-validate: %v", err)
+	}
+
+	// Stage 06-review: verifica TECH.md Verification Commands + campos JSON nomeados (assumptions, degraded) + report.json e plan.md completos.
+	ctx06, err := ag.AssembleStageContext("06-review", AssembleOptions{Tech: "bgp", Run: run})
+	if err != nil {
+		t.Fatalf("06-review: %v", err)
+	}
+	if !strings.Contains(ctx06.SystemPrompt, "## Verification Commands") {
+		t.Errorf("06-review SystemPrompt missing Verification Commands")
+	}
+	for _, want := range []string{
+		"### frr.conf",
+		`"mode":"static"`,
+		`"assumptions": [`,
+		`"degraded": true`,
+		"## Rollback",
+	} {
+		if !strings.Contains(ctx06.UserPrompt, want) {
+			t.Errorf("06-review UserPrompt missing %q:\n%s", want, ctx06.UserPrompt)
+		}
+	}
+
+	// Garante que todos os 4 Tech packs instalados (bgp, ospf, isis, bfd) montam 01-intent, 03-plan e 06-review sem erro.
+	for _, tech := range []string{"bgp", "ospf", "isis", "bfd"} {
+		for _, stage := range []string{"01-intent", "03-plan", "06-review"} {
+			if _, err := ag.AssembleStageContext(stage, AssembleOptions{Tech: tech, Run: run, UserTurn: "test"}); err != nil {
+				t.Errorf("AssembleStageContext(%s, tech=%s) failed: %v", stage, tech, err)
+			}
+		}
+	}
+}
+
+func TestAssembleNamedInCasesAndErrors(t *testing.T) {
+	restore := config.SetDir(t.TempDir())
+	defer restore()
+
+	ag, err := Load("builder")
+	if err != nil {
+		t.Fatalf("Load(builder): %v", err)
+	}
+	run, err := OpenRunStore("builder")
+	if err != nil {
+		t.Fatalf("OpenRunStore: %v", err)
+	}
+	_, _ = run.WriteArtifact("02-evidence", "evidence.json", []byte(`{"chunks":[],"degraded":false,"reason":""}`))
+	_, _ = run.WriteArtifact("03-plan", "plan.md", []byte("## Blocks\nOSPF\n"))
+
+	// 1. example.md ausente -> nenhuma seleção (sem erro).
+	ctx, err := ag.AssembleStageContext("04-render", AssembleOptions{Tech: "ospf", Run: run})
+	if err != nil {
+		t.Fatalf("missing example.md should not error: %v", err)
+	}
+	if !hasSkippedNamedIn(ctx.SystemInputs) {
+		t.Errorf("expected Named in input to be marked Skipped when example.md is missing")
+	}
+
+	// 2. example.md = "none" -> nenhuma seleção (sem erro).
+	_, _ = run.WriteArtifact("03-plan", "example.md", []byte("none\nwhy: custom topology\n"))
+	ctx, err = ag.AssembleStageContext("04-render", AssembleOptions{Tech: "ospf", Run: run})
+	if err != nil {
+		t.Fatalf("example.md=none should not error: %v", err)
+	}
+	if !hasSkippedNamedIn(ctx.SystemInputs) {
+		t.Errorf("expected Named in input to be marked Skipped for none")
+	}
+
+	// 3. example.md com arquivo inexistente -> erro listando nomes válidos.
+	_, _ = run.WriteArtifact("03-plan", "example.md", []byte("nonexistent.md\nwhy: bad\n"))
+	_, err = ag.AssembleStageContext("04-render", AssembleOptions{Tech: "ospf", Run: run})
+	if !errors.Is(err, ErrInvalidNamedSelection) {
+		t.Fatalf("nonexistent example err = %v, want ErrInvalidNamedSelection", err)
+	}
+	if !strings.Contains(err.Error(), "ospf-p2p-core.md") {
+		t.Errorf("error should list valid example names, got: %v", err)
+	}
+
+	// 4. example.md tentando path traversal -> erro listando nomes válidos.
+	_, _ = run.WriteArtifact("03-plan", "example.md", []byte("../syntax.md\nwhy: escape\n"))
+	_, err = ag.AssembleStageContext("04-render", AssembleOptions{Tech: "ospf", Run: run})
+	if !errors.Is(err, ErrInvalidNamedSelection) {
+		t.Fatalf("traversal example err = %v, want ErrInvalidNamedSelection", err)
+	}
+	if !strings.Contains(err.Error(), "ospf-p2p-core.md") {
+		t.Errorf("traversal error should list valid example names, got: %v", err)
+	}
+}
+
+func TestAssembleErrorsPathTraversalMissingHeadingAndBadTech(t *testing.T) {
+	root := t.TempDir()
+	agentsRoot := filepath.Join(root, "agents")
+	agentDir := filepath.Join(agentsRoot, "demo")
+	writeFixture(t, filepath.Join(agentDir, "CONTEXT.md"), "# Demo\n")
+	writeFixture(t, filepath.Join(agentDir, "shared", "doc.md"), "# Doc\n\n## Exists\n\nHello.\n")
+	writeFixture(t, filepath.Join(root, "secret.txt"), "top-secret")
+
+	t.Run("layer 3 path traversal", func(t *testing.T) {
+		writeFixture(t, filepath.Join(agentDir, "stages", "01-test", "CONTEXT.md"), `---
+name: 01-test
+executor: llm
+description: Traversal test.
+---
+## Inputs
+| Source | File/Location | Section/Scope | Why |
+|--------|---------------|---------------|-----|
+| Shared | ../../../../secret.txt | Full file | Escape |
+
+## Outputs
+| Artifact | Location | Format |
+|----------|----------|--------|
+| Out | out.md | MD |
+`)
+		ag, err := LoadFromDir(agentDir, agentsRoot)
+		if err != nil {
+			t.Fatalf("LoadFromDir: %v", err)
+		}
+		_, err = ag.AssembleStageContext("01-test", AssembleOptions{Run: NewRunStore(filepath.Join(root, "run"))})
+		if !errors.Is(err, ErrPathEscape) {
+			t.Errorf("Layer 3 traversal err = %v, want ErrPathEscape", err)
+		}
+	})
+
+	t.Run("layer 4 path traversal", func(t *testing.T) {
+		writeFixture(t, filepath.Join(agentDir, "stages", "01-test", "CONTEXT.md"), `---
+name: 01-test
+executor: llm
+description: Layer 4 traversal.
+---
+## Inputs
+| Source | File/Location | Section/Scope | Why |
+|--------|---------------|---------------|-----|
+| Previous stage | ../../secret.txt | Full file | Escape |
+
+## Outputs
+| Artifact | Location | Format |
+|----------|----------|--------|
+| Out | out.md | MD |
+`)
+		ag, err := LoadFromDir(agentDir, agentsRoot)
+		if err != nil {
+			t.Fatalf("LoadFromDir: %v", err)
+		}
+		_, err = ag.AssembleStageContext("01-test", AssembleOptions{Run: NewRunStore(filepath.Join(root, "run"))})
+		if !errors.Is(err, ErrPathEscape) {
+			t.Errorf("Layer 4 traversal err = %v, want ErrPathEscape", err)
+		}
+	})
+
+	t.Run("missing heading fails explicitly", func(t *testing.T) {
+		writeFixture(t, filepath.Join(agentDir, "stages", "01-test", "CONTEXT.md"), `---
+name: 01-test
+executor: llm
+description: Missing heading test.
+---
+## Inputs
+| Source | File/Location | Section/Scope | Why |
+|--------|---------------|---------------|-----|
+| Shared | ../../shared/doc.md | "Exists" and "Missing" | Need both |
+
+## Outputs
+| Artifact | Location | Format |
+|----------|----------|--------|
+| Out | out.md | MD |
+`)
+		ag, err := LoadFromDir(agentDir, agentsRoot)
+		if err != nil {
+			t.Fatalf("LoadFromDir: %v", err)
+		}
+		_, err = ag.AssembleStageContext("01-test", AssembleOptions{Run: NewRunStore(filepath.Join(root, "run"))})
+		if !errors.Is(err, ErrHeadingNotFound) {
+			t.Errorf("missing heading err = %v, want ErrHeadingNotFound", err)
+		}
+	})
+
+	t.Run("invalid tech placeholder rejected", func(t *testing.T) {
+		writeFixture(t, filepath.Join(agentDir, "stages", "01-test", "CONTEXT.md"), `---
+name: 01-test
+executor: llm
+description: Bad tech test.
+---
+## Inputs
+| Source | File/Location | Section/Scope | Why |
+|--------|---------------|---------------|-----|
+| Tech pack | ../../shared/{{TECH}}.md | Full file | Tech |
+
+## Outputs
+| Artifact | Location | Format |
+|----------|----------|--------|
+| Out | out.md | MD |
+`)
+		ag, err := LoadFromDir(agentDir, agentsRoot)
+		if err != nil {
+			t.Fatalf("LoadFromDir: %v", err)
+		}
+		if _, err := ag.AssembleStageContext("01-test", AssembleOptions{Tech: ""}); err == nil {
+			t.Errorf("expected error for empty {{TECH}}")
+		}
+		if _, err := ag.AssembleStageContext("01-test", AssembleOptions{Tech: "../secret"}); err == nil {
+			t.Errorf("expected error for traversal {{TECH}}")
+		}
+	})
+}
+
+func hasSkippedNamedIn(inputs []ResolvedInput) bool {
+	for _, in := range inputs {
+		if in.Spec.Scope.Kind == ScopeNamedIn && in.Skipped {
+			return true
+		}
+	}
+	return false
+}

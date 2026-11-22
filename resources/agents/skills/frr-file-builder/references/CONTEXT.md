@@ -14,7 +14,7 @@ The shape below is local to this skill. The teacher keeps its own, in
 
 | File | Loaded By | Contains |
 |------|-----------|----------|
-| `TECH.md` | skill, 01-intent, 03-plan | Scope, daemon set, vocabulary, required facts, example index |
+| `TECH.md` | skill, 01-intent, 03-plan, 06-review | Scope, daemon set, vocabulary, required facts, example index, verification commands |
 | `syntax.md` | skill, 04-render | Artifact shape and syntax rules |
 | `doctrine.md` | skill, 03-plan | The protocol's policy section (Session Policy, Adjacency Policy, Profile Policy), non negotiable security and performance rules |
 | `checklist.md` | 06-review | Verifiable pass/fail questions over the artifact |
