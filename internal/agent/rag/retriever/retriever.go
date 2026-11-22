@@ -114,6 +114,98 @@ func Retrieve(ctx context.Context, cfg rag.Config, queries []rag.QuerySuggestion
 	return results, nil
 }
 
+// MergeScoredChunks agrega listas de chunks pontuados vindas de múltiplas
+// queries, deduplicando por ChunkID (somando os scores RRF entre queries),
+// ordenando de forma determinística por score decrescente (desempate por ID) e
+// aplicando o limite quando limit > 0.
+func MergeScoredChunks(batches [][]rag.ScoredChunk, limit int) []rag.ScoredChunk {
+	total := make(map[string]float64)
+	for _, batch := range batches {
+		for _, item := range batch {
+			if item.ID == "" {
+				continue
+			}
+			total[item.ID] += item.Score
+		}
+	}
+	if len(total) == 0 {
+		return []rag.ScoredChunk{}
+	}
+
+	out := make([]rag.ScoredChunk, 0, len(total))
+	for id, score := range total {
+		out = append(out, rag.ScoredChunk{ID: id, Score: score})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Score == out[j].Score {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].Score > out[j].Score
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+// RetrieveChunks executa a busca híbrida + fusão RRF para todas as queries sob
+// o conjunto único de filtros e devolve os rag.Chunk estruturados, deduplicados
+// por ChunkID e limitados a cfg.Limit (sem achatar em rag.Result.Response e sem
+// gravar espelho em tmp/retrieval/).
+func RetrieveChunks(ctx context.Context, cfg rag.Config, queries []rag.QuerySuggestion, filtros rag.Filters) ([]rag.Chunk, error) {
+	cfg = cfg.WithDefaults()
+
+	if len(queries) == 0 {
+		return []rag.Chunk{}, nil
+	}
+
+	store, err := db.OpenDB(ctx, cfg.DSN)
+	if err != nil {
+		return nil, fmt.Errorf("abrindo pool pgx: %w", err)
+	}
+
+	if err := ProbeEmbeddingDim(ctx, cfg, store); err != nil {
+		return nil, err
+	}
+
+	texts := make([]string, len(queries))
+	for i, q := range queries {
+		texts[i] = q.Query
+	}
+
+	vectors, err := embedTexts(ctx, cfg, texts)
+	if err != nil {
+		return nil, fmt.Errorf("embedding de queries: %w", err)
+	}
+
+	batches := make([][]rag.ScoredChunk, 0, len(queries))
+	for i, q := range queries {
+		vecs, err := searchVector(ctx, store, cfg, filtros, vectors[i])
+		if err != nil {
+			return nil, fmt.Errorf("busca vetorial [%s]: %w", q.Query, err)
+		}
+		fts, err := searchFTS(ctx, store, cfg, q.Query, filtros)
+		if err != nil {
+			return nil, fmt.Errorf("busca full-text [%s]: %w", q.Query, err)
+		}
+		batches = append(batches, FuseRRF(vecs, fts, rag.RrfK, cfg.Limit))
+	}
+
+	merged := MergeScoredChunks(batches, cfg.Limit)
+	if len(merged) == 0 {
+		return []rag.Chunk{}, nil
+	}
+
+	chunks, err := fetchChunks(ctx, store, merged)
+	if err != nil {
+		return nil, fmt.Errorf("buscando metadados dos chunks: %w", err)
+	}
+	if chunks == nil {
+		return []rag.Chunk{}, nil
+	}
+	return chunks, nil
+}
+
 // buildResponse monta o texto de contexto a partir dos chunks recuperados:
 // parent_content + indicação de origem.
 func buildResponse(chunks []rag.Chunk) string {
