@@ -28,6 +28,7 @@ import (
 	agentapi "github.com/Gabriel-Araujo/network_agent/internal/agent"
 	"github.com/Gabriel-Araujo/network_agent/internal/agent/rag"
 	"github.com/Gabriel-Araujo/network_agent/internal/agent/rag/env"
+	"github.com/Gabriel-Araujo/network_agent/internal/agents"
 	"github.com/Gabriel-Araujo/network_agent/internal/history"
 	"github.com/Gabriel-Araujo/network_agent/internal/logger"
 	"github.com/Gabriel-Araujo/network_agent/internal/skills"
@@ -65,6 +66,12 @@ type Outcome struct {
 	// it (it owns the meter and the window probe); a provider that reports
 	// nothing leaves the zero value.
 	Usage responses.ResponseUsage
+
+	// ContextPeak records the maximum InputTokens observed in a single LLM call
+	// during the turn (populated by multi-stage runs such as the Builder
+	// Pipeline so the UI context meter reflects peak window usage instead of the
+	// sum across stages). Zero means fall back to Usage.InputTokens.
+	ContextPeak int64
 
 	// Subagent names the Subagente that answered, and it is an invariant of
 	// a turn that answered: whenever Run returns err == nil this is one of
@@ -121,10 +128,21 @@ type Outcome struct {
 // which stopped the turn from existing, and the default Subagente's
 // configuration failing to load, which leaves nobody to answer it. The State is
 // valid either way.
-func Run(ctx context.Context, agent *agentapi.Agent, transcript []history.Message, input string, state State) (Outcome, State, error) {
+func Run(ctx context.Context, agent *agentapi.Agent, transcript []history.Message, input string, state State, opts ...Option) (Outcome, State, error) {
 	if agent == nil {
 		return Outcome{}, state, errors.New("turn: nil agent")
 	}
+	var cfg runOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	if out, next, handled, err := interceptBuilderTurn(ctx, agent, transcript, input, state, cfg); handled {
+		return out, next, err
+	}
+
 	var out Outcome
 
 	// The turn asks two disjoint questions, and asks them concurrently
@@ -164,6 +182,15 @@ func Run(ctx context.Context, agent *agentapi.Agent, transcript []history.Messag
 		out.Filters = rag.FiltersFrom(classification)
 	}
 
+	if routed, _ := routedName(routing, routingErr, out.Filters); routed == builderSubagentName {
+		bOut, bState, fallbackSingleTurn, bErr := runBuilderPipeline(ctx, agent, input, state, out, cfg)
+		if !fallbackSingleTurn {
+			return bOut, bState, bErr
+		}
+		out = bOut
+		state = bState
+	}
+
 	turnAgent, subagent, warning, err := agentForTurn(agent, routing, routingErr, out.Filters)
 	if err != nil {
 		return out, state, err
@@ -173,6 +200,19 @@ func Run(ctx context.Context, agent *agentapi.Agent, transcript []history.Messag
 	}
 	out.Subagent = subagent
 
+	return completeSingleTurn(ctx, agent, turnAgent, classification, transcript, input, state, out)
+}
+
+func completeSingleTurn(
+	ctx context.Context,
+	agent *agentapi.Agent,
+	turnAgent *agentapi.Agent,
+	classification map[string]string,
+	transcript []history.Message,
+	input string,
+	state State,
+	out Outcome,
+) (Outcome, State, error) {
 	// Skip rule: the retrieval only runs when the RAG classification differs
 	// from the previous turn; skipped, the context is the last real
 	// retrieval's ("" = there never was one, so no block at all).
@@ -297,14 +337,10 @@ func recheckMermaid(ctx context.Context, turnAgent *agentapi.Agent, transcript [
 	out.MermaidBlocks = retried
 }
 
-// sumUsage adds two providers' usage reports. Only the totals are summed: the
-// front projects those, and the nested breakdowns have no meaning added across
-// two calls.
+// sumUsage adds two providers' usage reports preserving the JSON.*.Valid flags
+// so the UI's projectUsage never loses track of reported usage.
 func sumUsage(a, b responses.ResponseUsage) responses.ResponseUsage {
-	a.InputTokens += b.InputTokens
-	a.OutputTokens += b.OutputTokens
-	a.TotalTokens += b.TotalTokens
-	return a
+	return agents.SumUsage(a, b)
 }
 
 // agentForTurn mounts the Subagente that answers the turn and reports its name,

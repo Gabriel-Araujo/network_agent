@@ -48,6 +48,15 @@ func (a *Agent) WithSkillTurn(turn skills.Turn) *Agent {
 	return &c
 }
 
+// Workspace devolve o caminho do Workspace do usuário vinculado a este Agent
+// (vazio quando nenhuma pasta foi escolhida).
+func (a *Agent) Workspace() string {
+	if a == nil {
+		return ""
+	}
+	return a.workspace
+}
+
 // Init monta um Agent. providerURL e apiKey são a conexão — a URL do provedor
 // é por onde ContextWindow sonda a janela de contexto, que o cliente do SDK não
 // guarda em lugar nenhum legível.

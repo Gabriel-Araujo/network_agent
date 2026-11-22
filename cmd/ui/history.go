@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
 	"time"
 
+	"github.com/Gabriel-Araujo/network_agent/internal/agent"
+	"github.com/Gabriel-Araujo/network_agent/internal/agents"
 	"github.com/Gabriel-Araujo/network_agent/internal/history"
 	"github.com/Gabriel-Araujo/network_agent/internal/turn"
 	"github.com/Gabriel-Araujo/network_agent/internal/types"
@@ -178,22 +181,36 @@ func (a *App) RenameConversation(id, title string) (history.Conversation, error)
 	return history.ProjectConversation(conv), nil
 }
 
-// DeleteConversation apaga a conversa do disco.
+// DeleteConversation apaga a conversa do disco e limpa a Run tree do Builder
+// caso a Run ativa pertença à Conversa removida.
 func (a *App) DeleteConversation(id string) error {
 	if err := a.store.Delete(id); err != nil {
 		return errHistory(err)
+	}
+
+	a.turnStateMux.Lock()
+	delete(a.turnState, id)
+	a.turnStateMux.Unlock()
+
+	if trimmed := strings.TrimSpace(id); trimmed != "" {
+		if runStore, err := agents.OpenRunStore("builder"); err == nil {
+			if st, loadErr := runStore.LoadState(); loadErr == nil && strings.TrimSpace(st.ConversationID) == trimmed {
+				if clearErr := runStore.Clear(); clearErr != nil {
+					log.Warn("falha ao limpar Run tree do Builder após apagar conversa", "conv", trimmed, "err", clearErr)
+				}
+			}
+		}
 	}
 	return nil
 }
 
 // ---------- o turno ----------
 
-// runTurn é a composição do turno (internal/turn). É variável de pacote pelo
-// mesmo motivo do seam de teste do próprio internal/turn (`var retrieval =
-// retrieve`): a composição de verdade classifica duas vezes, busca no banco do
-// RAG e chama o LLM, e nada disso um teste de unidade tem. A produção nunca a
-// troca.
-var runTurn = turn.Run
+// runTurn permite que testes de unidade substituam a composição do turno
+// (internal/turn) por um seam leve sem precisar de banco RAG ou LLM. Quando
+// nil (valor de produção), AskAgent invoca turn.Run diretamente com
+// WithConversationID e WithStatusFunc.
+var runTurn func(context.Context, *agent.Agent, []history.Message, string, turn.State) (turn.Outcome, turn.State, error)
 
 // logTurn registra o metadado do turno que NÃO vai à tela: o Subagente que
 // respondeu, os filtros de busca, o tamanho do contexto recuperado e o
@@ -321,9 +338,25 @@ func (a *App) AskAgent(convID, prompt string) (history.Conversation, error) {
 
 	// O turno inteiro é a composição (classificação genérica + roteamento,
 	// Modo RAG com skip rule, retrieval, <recovered_context>, scanner de
-	// Mermaid, chamada ao LLM). Daqui para baixo este método só persiste e
-	// transmite o que ela devolveu.
-	out, state, err := runTurn(a.ctx, ag, history.ProjectTranscript(conv.Messages), prompt, a.loadTurnState(convID))
+	// Mermaid, Pipeline do Builder ou chamada ao LLM). Daqui para baixo este
+	// método só persiste e transmite o que ela devolveu.
+	var (
+		out   turn.Outcome
+		state turn.State
+	)
+	if runTurn != nil {
+		out, state, err = runTurn(a.ctx, ag, history.ProjectTranscript(conv.Messages), prompt, a.loadTurnState(convID))
+	} else {
+		out, state, err = turn.Run(
+			a.ctx,
+			ag,
+			history.ProjectTranscript(conv.Messages),
+			prompt,
+			a.loadTurnState(convID),
+			turn.WithConversationID(convID),
+			turn.WithStatusFunc(a.emitStatus),
+		)
+	}
 
 	// O State é guardado ANTES de olhar o erro: ele vale nas duas saídas do
 	// turn.Run, e perdê-lo num turno que falhou faria o seguinte re-disparar
@@ -346,7 +379,7 @@ func (a *App) AskAgent(convID, prompt string) (history.Conversation, error) {
 		Time:      history.NowStamp(),
 		Status:    history.StatusDone,
 		ElapsedMs: int(elapsed.Milliseconds()),
-		Usage:     projectUsage(out.Usage, win),
+		Usage:     projectUsage(out.Usage, win, out.ContextPeak),
 		Subagent:  out.Subagent,
 		Warnings:  out.Warnings,
 	}
@@ -413,20 +446,25 @@ func (a *App) recordFailedTurn(convID string, cause error, warnings []string) (h
 // projectUsage projeta o uso que o provedor reportou no TokenUsage persistido.
 // "Não reportou" e zero não são a mesma coisa: o SDK marca campo presente em
 // JSON.*.Valid, e sem nenhum uso reportado o valor é nil — o disco não recebe
-// uma medida que ninguém mediu. O contexto usado é o que foi enviado ao
-// provedor no payload, o número que o medidor da UI compara com a janela; a
-// janela e a origem dela vêm da sondagem do modelo ativo (ContextWindow), para
-// o medidor não exibir um número declarado como se fosse medido.
-func projectUsage(u responses.ResponseUsage, win contextWindow) *history.TokenUsage {
+// uma medida que ninguém mediu. O contexto usado é o pico de InputTokens do
+// turno quando informado (> 0, como em execuções multi-estágio do Pipeline do
+// Builder) ou InputTokens somado no turno único; a janela e a origem dela vêm da
+// sondagem do modelo ativo (ContextWindow), para o medidor não exibir um número
+// declarado como se fosse medido.
+func projectUsage(u responses.ResponseUsage, win contextWindow, contextPeak ...int64) *history.TokenUsage {
 	in, out, total := u.JSON.InputTokens, u.JSON.OutputTokens, u.JSON.TotalTokens
 	if !in.Valid() && !out.Valid() && !total.Valid() {
 		return nil
+	}
+	used := u.InputTokens
+	if len(contextPeak) > 0 && contextPeak[0] > 0 {
+		used = contextPeak[0]
 	}
 	return &history.TokenUsage{
 		Input:         int(u.InputTokens),
 		Output:        int(u.OutputTokens),
 		Total:         int(u.TotalTokens),
-		ContextUsed:   int(u.InputTokens),
+		ContextUsed:   int(used),
 		ContextTotal:  int(win.Total),
 		ContextSource: win.Source,
 	}

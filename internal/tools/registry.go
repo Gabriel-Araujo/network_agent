@@ -235,3 +235,43 @@ func CallFunction(
 			failure(call.Name, args[key], root, errors.New("não é uma file tool"))
 	}
 }
+
+// WorkspaceWriteResult descreve o resultado de uma gravação direta no Workspace.
+type WorkspaceWriteResult struct {
+	Path     string // caminho resolvido gravado (separadores '/')
+	Replaced bool   // true se sobrescreveu um arquivo já existente
+	Notice   string // cabeçalho "Created new file: <path>" ou "Replaced existing file: <path>"
+}
+
+// WriteWorkspaceFile grava content em filePath dentro do Workspace reutilizando
+// exatamente as mesmas guardas de rootFor (ErrNoWorkspace, ErrWorkspaceGone,
+// ErrReadOnlyRoot) aplicadas às file tools. Em recusa ou erro de I/O, devolve
+// um *Report tipado pronto para virar Aviso no turno.
+func WriteWorkspaceFile(workspace, filePath, content string) (WorkspaceWriteResult, *Report) {
+	appRoot, err := config.MaterialRoot()
+	if err != nil {
+		log.Error("falha ao resolver a raiz do material do agente", "tool", filetools.WRITE_TOOL_NAME, "err", err)
+		return WorkspaceWriteResult{}, failure(filetools.WRITE_TOOL_NAME, filePath, "", fmt.Errorf("resolvendo a raiz do material do agente: %w", err))
+	}
+
+	root, refusal, fail := rootFor(appRoot, filetools.WRITE_TOOL_NAME, filePath, workspace)
+	if refusal != "" {
+		return WorkspaceWriteResult{}, fail
+	}
+
+	out, err := filetools.WriteFile(root, filePath, content)
+	if err != nil {
+		return WorkspaceWriteResult{}, failure(filetools.WRITE_TOOL_NAME, filePath, root, err)
+	}
+
+	header, _, _ := strings.Cut(out, "\n")
+	replaced := strings.HasPrefix(header, filetools.WRITE_REPLACED_NOTICE)
+	resolved := strings.TrimPrefix(header, filetools.WRITE_CREATED_NOTICE)
+	resolved = strings.TrimPrefix(resolved, filetools.WRITE_REPLACED_NOTICE)
+
+	return WorkspaceWriteResult{
+		Path:     resolved,
+		Replaced: replaced,
+		Notice:   header,
+	}, nil
+}
