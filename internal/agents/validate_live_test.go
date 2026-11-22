@@ -133,8 +133,10 @@ func TestLiveValidateStageWithPodman(t *testing.T) {
 		assertNoRule(t, outcome.Report.Findings, validate.RuleMissingRouteMap)
 	})
 
-	// Confirma ausência de containers órfãos criados pelo harness.
-	res, err := rt.Exec(context.Background(), "ps", "-a", "--filter", "label="+container.LabelManaged+"=true", "--format", "{{.ID}}")
+	// Confirma ausência de containers órfãos encerrados (status=exited evita
+	// falso positivo com containers ativos de ./internal/frr/... quando go test
+	// executa pacotes em paralelo).
+	res, err := rt.Exec(context.Background(), "ps", "-a", "--filter", "label="+container.LabelManaged+"=true", "--filter", "status=exited", "--format", "{{.ID}}")
 	if err != nil {
 		t.Fatalf("falha ao verificar containers órfãos: %v (%s)", err, res.Stderr)
 	}

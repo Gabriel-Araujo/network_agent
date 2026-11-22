@@ -466,7 +466,7 @@ func TestDriveAoVivoWorkspace(t *testing.T) {
 		"para um roteador r1 com BGP no AS 65001, router-id 10.0.0.1, " +
 		"anunciando o prefixo 192.168.10.0/24 via eBGP para o vizinho 10.0.0.2 no AS 65002 " +
 		"com política de entrada/saída padrão e sem autenticação MD5/TCP-AO."
-	const respostasExtras = "Hostname r1, sem autenticação, política padrão aceitando prefixos de 10.0.0.2 e anunciando apenas 192.168.10.0/24."
+	const respostasExtras = "Hostname r1, tabela default (sem VRF), sessão eBGP direta de 1 salto sobre interface física, sem autenticação (aceito regressão de segurança com aviso), aceitando apenas a rota default 0.0.0.0/0 de 10.0.0.2 e anunciando apenas 192.168.10.0/24, sem BFD e sem RPKI."
 
 	// §1: o Builder atravessa o Checkpoint 03-plan e só grava no Workspace após aprovação.
 	concluiRunBuilderAoVivo(t, a, conv.ID, "builder", pedidoBGP, respostasExtras)
