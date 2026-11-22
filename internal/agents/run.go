@@ -219,6 +219,55 @@ func (s *RunStore) WriteArtifact(stage, name string, data []byte) (string, error
 	return path, nil
 }
 
+// ReplaceStageArtifacts grava atomicamente o conjunto completo de Artifacts de
+// um Stage e remove arquivos obsoletos que permaneceram de execuções anteriores
+// do mesmo Stage (por exemplo, um `daemons` opcional que deixou de ser emitido
+// após revisão do plano ou retry).
+func (s *RunStore) ReplaceStageArtifacts(stage string, artifacts map[string][]byte) error {
+	stageDir, err := s.StageDir(stage)
+	if err != nil {
+		return err
+	}
+
+	resolved := make(map[string]string, len(artifacts))
+	for name := range artifacts {
+		p, aErr := s.artifactPath(stage, name)
+		if aErr != nil {
+			return aErr
+		}
+		resolved[name] = p
+	}
+
+	s.mux.Lock()
+	defer s.mux.Unlock()
+
+	for name, path := range resolved {
+		if err := writeFileAtomic(path, artifacts[name]); err != nil {
+			return err
+		}
+	}
+
+	entries, err := os.ReadDir(stageDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("agents: falha ao limpar artefatos antigos em %s: %w", stageDir, err)
+	}
+	for _, e := range entries {
+		if e.IsDir() || strings.HasSuffix(e.Name(), tmpSuffix) {
+			continue
+		}
+		if _, keep := resolved[e.Name()]; keep {
+			continue
+		}
+		if err := os.Remove(filepath.Join(stageDir, e.Name())); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("agents: falha ao remover artefato obsoleto %s/%s: %w", stage, e.Name(), err)
+		}
+	}
+	return nil
+}
+
 // ReadArtifact lê os bytes crus de um Artifact da Run tree.
 func (s *RunStore) ReadArtifact(stage, name string) ([]byte, error) {
 	path, err := s.artifactPath(stage, name)
