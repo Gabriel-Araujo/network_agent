@@ -21,6 +21,11 @@ import (
 
 const builderSubagentName = "builder"
 
+// ThinkingEvent re-exporta o evento de streaming de raciocínio do pacote agent
+// para que chamadores (como cmd/ui) recebam deltas ao vivo sem depender
+// diretamente do contrato interno de streaming.
+type ThinkingEvent = agentapi.ThinkingEvent
+
 // Option configura comportamento opcional de um turno em Run sem quebrar
 // chamadores legados (como cmd/cli e testes existentes).
 type Option func(*runOptions)
@@ -28,6 +33,7 @@ type Option func(*runOptions)
 type runOptions struct {
 	conversationID string
 	statusFunc     func(string)
+	thinkingFunc   agentapi.ThinkingFunc
 }
 
 // WithConversationID vincula o turno à Conversa dona (usado pela UI para
@@ -43,6 +49,15 @@ func WithConversationID(id string) Option {
 func WithStatusFunc(fn func(string)) Option {
 	return func(o *runOptions) {
 		o.statusFunc = fn
+	}
+}
+
+// WithThinkingFunc registra um callback para receber sessões de Thinking em
+// tempo real durante chamadas de resposta (Subagente single-turn e Stages LLM
+// do Pipeline do Builder).
+func WithThinkingFunc(fn agentapi.ThinkingFunc) Option {
+	return func(o *runOptions) {
+		o.thinkingFunc = fn
 	}
 }
 
@@ -192,7 +207,7 @@ func stageStatusLabel(stageName string) string {
 	}
 }
 
-func newBuilderWalker(builderAgent *agents.Agent, runStore *agents.RunStore, agent *agentapi.Agent, statusFn func(string)) (*agents.Walker, error) {
+func newBuilderWalker(builderAgent *agents.Agent, runStore *agents.RunStore, agent *agentapi.Agent, statusFn func(string), thinkingFn agentapi.ThinkingFunc) (*agents.Walker, error) {
 	retHook, valHook := currentBuilderHooks()
 	var onStage func(string)
 	if statusFn != nil {
@@ -203,7 +218,7 @@ func newBuilderWalker(builderAgent *agents.Agent, runStore *agents.RunStore, age
 	return agents.NewWalker(agents.WalkerConfig{
 		Agent:           builderAgent,
 		Run:             runStore,
-		LLM:             agents.NewAgentLLMCaller(agent),
+		LLM:             agents.NewAgentLLMCallerWithThinking(agent, thinkingFn),
 		Retriever:       retHook,
 		DaemonValidator: valHook,
 		OnStage:         onStage,
@@ -264,7 +279,7 @@ func interceptBuilderTurn(
 		return out, state, true, fmt.Errorf("carregando pipeline do Builder para retomada: %w", err)
 	}
 
-	walker, err := newBuilderWalker(builderAgent, runStore, agent, cfg.statusFunc)
+	walker, err := newBuilderWalker(builderAgent, runStore, agent, cfg.statusFunc, cfg.thinkingFunc)
 	if err != nil {
 		return out, state, true, err
 	}
@@ -293,7 +308,7 @@ func interceptBuilderTurn(
 			out, fErr := finalizeWalkResult(agent, runStore, res, out, rErr)
 			return out, state, true, fErr
 		case "aside":
-			asideOut, asideState, asideErr := runTeacherAside(ctx, agent, transcript, input, state)
+			asideOut, asideState, asideErr := runTeacherAside(ctx, agent, transcript, input, state, cfg.thinkingFunc)
 			return asideOut, asideState, true, asideErr
 		default:
 			res, rErr := walker.Resume(ctx, agents.ResumeRequest{
@@ -330,7 +345,7 @@ func interceptBuilderTurn(
 		out, fErr := finalizeWalkResult(agent, runStore, res, out, rErr)
 		return out, state, true, fErr
 	case "aside":
-		asideOut, asideState, asideErr := runTeacherAside(ctx, agent, transcript, input, state)
+		asideOut, asideState, asideErr := runTeacherAside(ctx, agent, transcript, input, state, cfg.thinkingFunc)
 		return asideOut, asideState, true, asideErr
 	case "revise":
 		res, rErr := walker.Resume(ctx, agents.ResumeRequest{
@@ -352,6 +367,7 @@ func interceptBuilderTurn(
 			if res != nil {
 				out.Usage = res.Usage
 				out.ContextPeak = res.ContextPeak
+				out.Thinking = append(out.Thinking, res.Thinking...)
 				for _, w := range res.Warnings {
 					out.Warnings = appendUniqueWarning(out.Warnings, w)
 				}
@@ -433,6 +449,7 @@ func runTeacherAside(
 	transcript []history.Message,
 	input string,
 	state State,
+	thinkingFn agentapi.ThinkingFunc,
 ) (Outcome, State, error) {
 	var out Outcome
 
@@ -450,7 +467,7 @@ func runTeacherAside(
 	}
 	out.Subagent = rag.DefaultSubagent
 
-	return completeSingleTurn(ctx, agent, teacherAgent, classification, transcript, input, state, out)
+	return completeSingleTurn(ctx, agent, teacherAgent, classification, transcript, input, state, out, thinkingFn)
 }
 
 type techResolutionKind int
@@ -603,7 +620,7 @@ func runBuilderPipeline(
 		}
 	}
 
-	walker, err := newBuilderWalker(builderAgent, runStore, agent, cfg.statusFunc)
+	walker, err := newBuilderWalker(builderAgent, runStore, agent, cfg.statusFunc, cfg.thinkingFunc)
 	if err != nil {
 		return out, state, false, err
 	}
@@ -628,6 +645,7 @@ func finalizeWalkResult(
 	if res != nil {
 		out.Usage = res.Usage
 		out.ContextPeak = res.ContextPeak
+		out.Thinking = append(out.Thinking, res.Thinking...)
 		for _, w := range res.Warnings {
 			out.Warnings = appendUniqueWarning(out.Warnings, w)
 		}

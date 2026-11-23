@@ -349,6 +349,10 @@ func testStoreContract(t *testing.T, newStore func(t *testing.T) Store) {
 				{ID: "call-1", Action: "run_command", Label: "vtysh -c 'show bgp summary'", Result: "BGP router identifier 10.0.0.1"},
 				{ID: "call-2", Action: "read_file", Label: "frr.conf", Result: "router bgp 65000"},
 			},
+			Thinking: []ThinkingSession{
+				{ID: "think-1", Content: "Primeiro raciocínio"},
+				{ID: "think-2", Label: "03-plan", Content: "Segundo raciocínio consecutivo"},
+			},
 		}
 		falha := Message{
 			ID:        uuid.NewString(),
@@ -357,6 +361,9 @@ func testStoreContract(t *testing.T, newStore func(t *testing.T) Store) {
 			Time:      "2026-09-21T14:33:10.002Z",
 			Status:    StatusError,
 			ElapsedMs: 1500,
+			Thinking: []ThinkingSession{
+				{ID: "think-err-1", Content: "Pensou antes de falhar"},
+			},
 			Error: &AgentError{
 				What: "Não consegui falar com o roteador",
 				Why:  "A sessão SSH caiu durante a configuração",
@@ -533,6 +540,9 @@ func cloneMessage(m Message) Message {
 	}
 	if m.ToolCalls != nil {
 		out.ToolCalls = append([]ToolCall(nil), m.ToolCalls...)
+	}
+	if m.Thinking != nil {
+		out.Thinking = append([]ThinkingSession(nil), m.Thinking...)
 	}
 	return out
 }

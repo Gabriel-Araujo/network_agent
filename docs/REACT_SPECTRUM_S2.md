@@ -253,8 +253,11 @@ DialogTrigger, DialogContainer, AlertDialog, FullscreenDialog, CustomDialog e Po
 ToastContainer e ToastQueue, TextField (`type="password"` etc.), TextArea, SearchField, RadioGroup
 e Radio, SelectBoxGroup, SegmentedControl, Switch, Checkbox, Badge, StatusLight, NotificationBadge,
 ProgressCircle, ProgressBar, Divider, Link, Tooltip, InlineAlert, IllustratedMessage, Skeleton,
-Disclosure, Accordion, Card, ListView, TreeView, TableView, Breadcrumbs, SideNav (alpha) e
-SideNavPanel (alpha).
+Disclosure, Accordion (`Accordion`, `AccordionItem`, `AccordionItemHeader`, `AccordionItemTitle`,
+`AccordionItemPanel` — em 1.8.2, `Accordion` envolve `DisclosureGroup` com `DisclosureContext` e os
+demais são wrappers diretos sobre `Disclosure`/`DisclosureHeader`/`DisclosureTitle`/`DisclosurePanel`;
+conferido em `dist/private/Accordion.mjs`, 2026-11-23), Card, ListView, TreeView, TableView,
+Breadcrumbs, SideNav (alpha) e SideNavPanel (alpha).
 Fontes: <https://react-spectrum.adobe.com/llms.txt> e as páginas `<Componente>.md` correspondentes
 (ex.: <https://react-spectrum.adobe.com/Dialog.md>, <https://react-spectrum.adobe.com/Menu.md>).
 

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,20 @@ import (
 	"github.com/openai/openai-go/v3/option"
 	"github.com/openai/openai-go/v3/responses"
 )
+
+func writeMockResponse(w http.ResponseWriter, body map[string]any, payload string) {
+	if stream, _ := body["stream"].(bool); stream {
+		var buf bytes.Buffer
+		if err := json.Compact(&buf, []byte(payload)); err == nil {
+			payload = buf.String()
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":%s}\n\n", payload)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	io.WriteString(w, payload)
+}
 
 // TestBuildInputProjetaOTranscript fixa a projeção transcript → itens de input:
 // system prompt, depois o transcript na ordem do disco, depois a mensagem nova.
@@ -81,16 +96,14 @@ func TestChatReenviaOTurnoSemEstadoNoServidor(t *testing.T) {
 		}
 		requests = append(requests, body)
 
-		w.Header().Set("Content-Type", "application/json")
-
 		if len(requests) == 1 {
-			io.WriteString(w, `{"id":"resp_1","object":"response","created_at":0,"status":"completed","model":"modelo",
+			writeMockResponse(w, body, `{"id":"resp_1","object":"response","created_at":0,"status":"completed","model":"modelo",
 				"output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"ferramenta_inexistente","arguments":"{}","status":"completed"}],
 				"parallel_tool_calls":false,"tool_choice":"auto","tools":[]}`)
 			return
 		}
 
-		io.WriteString(w, `{"id":"resp_2","object":"response","created_at":0,"status":"completed","model":"modelo",
+		writeMockResponse(w, body, `{"id":"resp_2","object":"response","created_at":0,"status":"completed","model":"modelo",
 			"output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"pronto","annotations":[]}]}],
 			"parallel_tool_calls":false,"tool_choice":"auto","tools":[]}`)
 	}))
@@ -213,8 +226,7 @@ func scriptedProvider(t *testing.T, bodies ...string) (*openai.Client, *[]map[st
 		}
 		requests = append(requests, body)
 
-		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, bodies[min(len(requests), len(bodies))-1])
+		writeMockResponse(w, body, bodies[min(len(requests), len(bodies))-1])
 	}))
 	t.Cleanup(server.Close)
 
@@ -706,14 +718,15 @@ func TestChatRegistraAAtivacaoEntregue(t *testing.T) {
 		var calls int
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			calls++
-			w.Header().Set("Content-Type", "application/json")
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
 			if calls == 1 {
-				io.WriteString(w, `{"id":"resp_1","object":"response","created_at":0,"status":"completed","model":"modelo",
+				writeMockResponse(w, body, `{"id":"resp_1","object":"response","created_at":0,"status":"completed","model":"modelo",
 					"output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"use_skill","arguments":"{\"skill_name\": \"mermaid\"}","status":"completed"}],
 					"parallel_tool_calls":false,"tool_choice":"auto","tools":[]}`)
 				return
 			}
-			io.WriteString(w, `{"id":"resp_2","object":"response","created_at":0,"status":"completed","model":"modelo",
+			writeMockResponse(w, body, `{"id":"resp_2","object":"response","created_at":0,"status":"completed","model":"modelo",
 				"output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"desenhado","annotations":[]}]}],
 				"parallel_tool_calls":false,"tool_choice":"auto","tools":[]}`)
 		}))

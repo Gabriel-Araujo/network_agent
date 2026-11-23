@@ -212,7 +212,7 @@ export class MermaidReplacement {
 
 /**
  * Message é uma mensagem da conversa. Vai para o disco inteira — inclusive
- * usage, toolCalls e error: nada do que a UI mostra é derivado na leitura.
+ * usage, toolCalls, thinking e error: nada do que a UI mostra é derivado na leitura.
  */
 export class Message {
     "id": string;
@@ -224,6 +224,7 @@ export class Message {
     "tokens"?: number;
     "usage"?: TokenUsage | null;
     "toolCalls"?: ToolCall[];
+    "thinking"?: ThinkingSession[];
     "error"?: AgentError | null;
 
     /**
@@ -273,8 +274,9 @@ export class Message {
         const $$createField7_0 = $$createType7;
         const $$createField8_0 = $$createType9;
         const $$createField9_0 = $$createType11;
-        const $$createField11_0 = $$createType12;
+        const $$createField10_0 = $$createType13;
         const $$createField12_0 = $$createType14;
+        const $$createField13_0 = $$createType16;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("usage" in $$parsedSource) {
             $$parsedSource["usage"] = $$createField7_0($$parsedSource["usage"]);
@@ -282,14 +284,17 @@ export class Message {
         if ("toolCalls" in $$parsedSource) {
             $$parsedSource["toolCalls"] = $$createField8_0($$parsedSource["toolCalls"]);
         }
+        if ("thinking" in $$parsedSource) {
+            $$parsedSource["thinking"] = $$createField9_0($$parsedSource["thinking"]);
+        }
         if ("error" in $$parsedSource) {
-            $$parsedSource["error"] = $$createField9_0($$parsedSource["error"]);
+            $$parsedSource["error"] = $$createField10_0($$parsedSource["error"]);
         }
         if ("warnings" in $$parsedSource) {
-            $$parsedSource["warnings"] = $$createField11_0($$parsedSource["warnings"]);
+            $$parsedSource["warnings"] = $$createField12_0($$parsedSource["warnings"]);
         }
         if ("mermaidRepair" in $$parsedSource) {
-            $$parsedSource["mermaidRepair"] = $$createField12_0($$parsedSource["mermaidRepair"]);
+            $$parsedSource["mermaidRepair"] = $$createField13_0($$parsedSource["mermaidRepair"]);
         }
         return new Message($$parsedSource as Partial<Message>);
     }
@@ -325,6 +330,37 @@ export enum Status {
     StatusDone = "done",
     StatusError = "error",
 };
+
+/**
+ * ThinkingSession representa uma sessão individual de raciocínio ("thinking")
+ * emitida pelo modelo durante o turno. Vai para o disco para exibição na UI,
+ * mas nunca é reenviada ao provedor nos turnos seguintes.
+ */
+export class ThinkingSession {
+    "id": string;
+    "label"?: string;
+    "content": string;
+
+    /** Creates a new ThinkingSession instance. */
+    constructor($$source: Partial<ThinkingSession> = {}) {
+        if (!("id" in $$source)) {
+            this["id"] = "";
+        }
+        if (!("content" in $$source)) {
+            this["content"] = "";
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new ThinkingSession instance from a string or object.
+     */
+    static createFrom($$source: any = {}): ThinkingSession {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new ThinkingSession($$parsedSource as Partial<ThinkingSession>);
+    }
+}
 
 /**
  * TokenUsage é o consumo de tokens do turno.
@@ -422,8 +458,10 @@ const $$createType6 = TokenUsage.createFrom;
 const $$createType7 = $Create.Nullable($$createType6);
 const $$createType8 = ToolCall.createFrom;
 const $$createType9 = $Create.Array($$createType8);
-const $$createType10 = AgentError.createFrom;
-const $$createType11 = $Create.Nullable($$createType10);
-const $$createType12 = $Create.Array($Create.Any);
-const $$createType13 = MermaidRepair.createFrom;
-const $$createType14 = $Create.Nullable($$createType13);
+const $$createType10 = ThinkingSession.createFrom;
+const $$createType11 = $Create.Array($$createType10);
+const $$createType12 = AgentError.createFrom;
+const $$createType13 = $Create.Nullable($$createType12);
+const $$createType14 = $Create.Array($Create.Any);
+const $$createType15 = MermaidRepair.createFrom;
+const $$createType16 = $Create.Nullable($$createType15);

@@ -1,4 +1,8 @@
 import {
+  Accordion,
+  AccordionItem,
+  AccordionItemPanel,
+  AccordionItemTitle,
   Content,
   Disclosure,
   DisclosurePanel,
@@ -14,13 +18,14 @@ import FileText from '@react-spectrum/s2/icons/FileText'
 import GlobeGrid from '@react-spectrum/s2/icons/GlobeGrid'
 import Search from '@react-spectrum/s2/icons/Search'
 import Visibility from '@react-spectrum/s2/icons/Visibility'
-import { Message, ToolCall, contextOrigin } from '../types'
+import { Message, ToolCall, UiThinkingSession, contextOrigin } from '../types'
 import Markdown from './Markdown'
 import { mono } from './CodeBlock'
 
 // As bolhas da Conversa (docs/FRONTEND.md, Componentes): a do usuário é própria;
-// o agente fala sem bolha, na largura da coluna. Tool call e "Mostrar resposta
-// original" são `Disclosure`, o erro e os Avisos são `InlineAlert`.
+// o agente fala sem bolha, na largura da coluna. Cada sessão de Thinking é um
+// `Accordion` separado e recolhido por padrão; tool call e "Mostrar resposta
+// original" são `Disclosure`; o erro e os Avisos são `InlineAlert`.
 
 const userCol = style({
   display: 'flex',
@@ -61,6 +66,30 @@ const usageOwn = style({ justifyContent: 'end' })
 const num = style({ fontWeight: 'bold', color: 'neutral' })
 const help = style({ cursor: 'help' })
 
+const thinkingList = style({
+  display: 'flex',
+  flexDirection: 'column',
+  gap: 8,
+  marginBottom: 12,
+})
+const thinkingHeader = style({
+  display: 'inline-flex',
+  alignItems: 'center',
+  gap: 8,
+})
+const thinkingState = style({
+  display: 'inline-flex',
+  alignItems: 'center',
+  gap: 4,
+  font: 'ui-sm',
+  fontWeight: 'normal',
+  color: 'neutral-subdued',
+})
+const thinkingBody = style({
+  maxHeight: '[320px]',
+  overflowY: 'auto',
+})
+
 const tools = style({ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 12 })
 const toolTitle = style({
   display: 'flex',
@@ -99,6 +128,46 @@ const ACTION_ICONS: Record<string, React.ReactNode> = {
   globe: <GlobeGrid styles={icon} />,
   pencil: <Edit styles={icon} />,
   eye: <Visibility styles={icon} />,
+}
+
+/**
+ * Renderiza cada sessão de Thinking em seu próprio `Accordion` (`isQuiet`)
+ * independente e recolhido por padrão — mesmo quando há sessões consecutivas.
+ * Mostra explicitamente quando a sessão está em execução (`Pensando…`) e
+ * quando parou (`Concluído`), com o conteúdo formatado em `Markdown`.
+ */
+function ThinkingSessions({ sessions }: { sessions: UiThinkingSession[] }) {
+  return (
+    <div className={thinkingList}>
+      {sessions.map((s) => (
+        <Accordion key={s.id} isQuiet size="S" density="compact" data-thinking-id={s.id}>
+          <AccordionItem id={s.id}>
+            <AccordionItemTitle>
+              <span className={thinkingHeader}>
+                <span>{s.label ? `Thinking · ${s.label}` : 'Thinking'}</span>
+                {s.streaming ? (
+                  <span className={thinkingState} role="status" data-thinking-state="running">
+                    <ProgressCircle size="S" isIndeterminate aria-label="Pensando" />
+                    <span>Pensando…</span>
+                  </span>
+                ) : (
+                  <span className={thinkingState} data-thinking-state="done">
+                    <CheckmarkCircle styles={doneIcon} aria-hidden="true" />
+                    <span>Concluído</span>
+                  </span>
+                )}
+              </span>
+            </AccordionItemTitle>
+            <AccordionItemPanel>
+              <div className={thinkingBody}>
+                <Markdown content={s.content} streaming={s.streaming} />
+              </div>
+            </AccordionItemPanel>
+          </AccordionItem>
+        </Accordion>
+      ))}
+    </div>
+  )
 }
 
 function ToolCallCard({ tc }: { tc: ToolCall }) {
@@ -219,11 +288,16 @@ export default function MessageBubble({ message }: { message: Message }) {
     ? repair.correctedContent : message.content
   const isEmpty = content.trim() === ''
   const warnings = message.warnings?.length ? <WarningList warnings={message.warnings} /> : null
+  const thinkingBlocks = message.thinking?.length ? (
+    <ThinkingSessions sessions={message.thinking} />
+  ) : null
+  const hasRunningThinking = !!message.thinking?.some((s) => s.streaming)
 
   return (
     <div className={agentCol} data-msg-id={message.id}>
       {message.error ? (
         <>
+          {thinkingBlocks}
           <InlineAlert variant="negative" styles={alertWide}>
             <Heading>{message.error.what}</Heading>
             <Content>
@@ -245,6 +319,8 @@ export default function MessageBubble({ message }: { message: Message }) {
               uma conversa gravada antes de o autor existir. */}
           {!streaming && <span className={author}>{message.subagent || 'Agente'}</span>}
 
+          {thinkingBlocks}
+
           {message.toolCalls && message.toolCalls.length > 0 && (
             <div className={tools}>
               {message.toolCalls.map((tc) => (
@@ -254,7 +330,7 @@ export default function MessageBubble({ message }: { message: Message }) {
           )}
 
           {isEmpty && streaming ? (
-            <ThinkingIndicator />
+            hasRunningThinking ? null : <ThinkingIndicator />
           ) : (
             <Markdown content={content} streaming={streaming} />
           )}

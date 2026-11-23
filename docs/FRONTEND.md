@@ -76,7 +76,7 @@ Este documento descreve o frontend **como ele está**. Os fatos sobre a bibliote
 - **Wails v3.1.0** (fixada por decisão do usuário, 2026-11-19; fatos em [`WAILS_V3.md`](WAILS_V3.md)):
   - `cmd/ui/main.go` monta `application.New` com o `App` como único serviço e uma janela frameless
     1024×768 que nasce escondida (ver **Tema**). O `App.ServiceStartup` guarda o `ctx` dos turnos, e o `emit` dos
-    eventos `agent:token`/`agent:done` vai pelo `Event.Emit` do app.
+    eventos `agent:thinking`/`agent:token`/`agent:done` vai pelo `Event.Emit` do app.
   - **Bindings:** `frontend/bindings/` é gerada pelo `wails3 generate bindings` em TypeScript
     (`-ts`, a única edição no Taskfile gerado: o TS 7 não lê o `@enum` do JSDoc das bindings em JS)
     e é **versionada**, para que `npm run build` e `npm test` passem sem a CLI. O `wails3 dev` e o
@@ -86,18 +86,19 @@ Este documento descreve o frontend **como ele está**. Os fatos sobre a bibliote
     vêm direto do `@wailsio/runtime`, que as bindings importam, e isso liga o arrasto da titlebar.
     O evento chega com o dado em `e.data`.
   - **Tipos:** os modelos Go das bindings são os tipos do front onde há equivalente. O `types.ts`
-    os reexporta (`AgentError`, `ToolCall`, `TokenUsage`, `MermaidFailure`, `MermaidReplacement`,
+    os reexporta (`AgentError`, `ThinkingSession`, `ToolCall`, `TokenUsage`, `MermaidFailure`, `MermaidReplacement`,
     `MermaidRepairStart`, `ContextWindow`, `Conversation`, e `AppConfig`/`ProviderConfig`/`ModelConfig`
     a partir de `types.Config`/`Provider`/`Model`). Ficam à mão os da tela: `Message` (o
-    `toUiMessages` a projeta da mensagem do Go, convertendo os enums `Role`/`Status` em literais),
-    `MermaidRepair` (o estado `repairing`) e `Connection` (o Go devolve `state` como `string`).
+    `toUiMessages` a projeta da mensagem do Go, convertendo os enums `Role`/`Status` em literais e
+    preservando `thinking`), `UiThinkingSession` (estende `ThinkingSession` com `streaming?: boolean`
+    para o turno ao vivo), `MermaidRepair` (o estado `repairing`) e `Connection` (o Go devolve `state` como `string`).
   - **Fora do app** (browser puro, testes): `inWails()` (`types.ts`) olha o
     `window._wails.environment`, que só existe quando o Go injeta o script, e nenhuma chamada ao Go é
     feita sem ele. O erro de uma chamada é um `RuntimeError` cuja `message` é o erro do Go, e
     `errorText(e)` tira dele o texto.
   - **A ponte chega depois do primeiro render:** o Go injeta o `environment` depois que a página
     carregou, então o `App` tem um estado `bridge` (`pending`/`ready`/`absent`) que espera até 3 s
-    pela ponte antes de carregar config/histórico/conexão e de assinar `agent:token`/`agent:done`.
+    pela ponte antes de carregar config/histórico/conexão e de assinar `agent:thinking`/`agent:token`/`agent:done`.
     Sem ela, abre como browser puro: sem histórico, e o envio falha visível.
   - Cancelar o seletor de pasta não é erro: o `PickWorkspace` trata o `"cancelled by user"` do v3
     como o `""` do v2.
@@ -326,10 +327,21 @@ trilho de Perguntas por cima. O Bloco de diagrama tem seção própria, logo aba
 - **Usuário** (`MessageBubble.tsx`): bolha à direita, `accent-subtle`, até 80% da coluna. Embaixo, a
   hora e a linha de tokens do turno (entrada, saída, total e o contexto com a origem).
 - **Agente:** sem bolha, na largura da coluna. No topo, o autor (o Subagente, ou "Agente"), só depois
-  do stream. Depois, os tool calls (cada um um `Disclosure isQuiet` compacto: ícone da ação, rótulo,
+  do stream. Depois, as sessões de **Thinking** (se houver), os tool calls (cada um um `Disclosure isQuiet` compacto: ícone da ação, rótulo,
   `CheckmarkCircle` e o resultado no painel), o Markdown (ou o "Trabalhando" com `ProgressCircle`
-  enquanto não há texto), o status do reparo do diagrama, o Aviso e a meta (hora, duração, tokens). O
+  enquanto não há texto nem uma sessão de Thinking em execução), o status do reparo do diagrama, o Aviso e a meta (hora, duração, tokens). O
   texto novo não faz fade: as keyframes do protótipo não entram.
+- **Thinking** (`MessageBubble.tsx`, `ThinkingSessions`): cada sessão de raciocínio emitida pelo
+  modelo (inclusive sessões consecutivas, que nunca são mescladas) é renderizada em seu próprio
+  `Accordion` do S2 (`isQuiet`, `size="S"`, `density="compact"`, com `AccordionItem`/`AccordionItemTitle`/`AccordionItemPanel`),
+  recolhido por padrão e com 8 px de vão entre eles. O título é "Thinking" (ou "Thinking · `<stage>`"
+  nos Stages LLM do Pipeline do Builder) e exibe explicitamente o estado da sessão: em execução
+  (`ProgressCircle size="S"` + "Pensando…", com `role="status"` enquanto `agent:thinking` ainda não
+  sinalizou `done`, ocultando o "Trabalhando" duplicado abaixo) ou parada (`CheckmarkCircle` +
+  "Concluído"). O conteúdo do painel é formatado com `Markdown` (altura máxima 320 px com rolagem).
+  Aparece também acima do `InlineAlert` quando o turno falha depois de raciocinar. As sessões são
+  gravadas no histórico em disco apenas para visualização e nunca voltam ao provedor nos turnos
+  seguintes.
 - **Erro do turno:** um `InlineAlert negative` no lugar da resposta: o título é o "o quê", e o
   conteúdo traz a causa (em JetBrains Mono, `pre-wrap`, porque o parse error do mermaid vem
   multilinha e o caret precisa alinhar) e o próximo passo.
@@ -507,6 +519,7 @@ elemento.
 | Bolha do usuário | própria | **pronto** | `MessageBubble.tsx` |
 | Meta da mensagem | própria | **pronto** | `MessageBubble.tsx` |
 | Tool call, "Mostrar resposta original" | S2 `Disclosure isQuiet`, densidade compacta | **pronto** | `MessageBubble.tsx` |
+| Sessão de Thinking | S2 `Accordion isQuiet` + `AccordionItem` (`size="S"`, `density="compact"`, um `Accordion` por sessão, recolhido por padrão; `ProgressCircle size="S"` + "Pensando…" em execução e `CheckmarkCircle` + "Concluído" quando para; painel em `Markdown`) | **pronto** | `MessageBubble.tsx` |
 | Pensando | S2 `ProgressCircle size="S" isIndeterminate` | **pronto** | `MessageBubble.tsx` |
 | Erro do turno | S2 `InlineAlert variant="negative"` | **pronto** | `MessageBubble.tsx` |
 | Avisos | um S2 `InlineAlert variant="notice"` por mensagem, com a lista dentro; na bolha, nunca num toast | **pronto** | `MessageBubble.tsx` |

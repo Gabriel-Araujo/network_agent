@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/Gabriel-Araujo/network_agent/internal/frr/container"
+	"github.com/Gabriel-Araujo/network_agent/internal/history"
+	"github.com/google/uuid"
 	"github.com/openai/openai-go/v3/responses"
 )
 
@@ -154,6 +156,7 @@ type WalkResult struct {
 	Usage            responses.ResponseUsage
 	ContextPeak      int64
 	Warnings         []string
+	Thinking         []history.ThinkingSession
 	RenderedFiles    map[string]string
 	Review           string
 	ValidationReport *ValidationReport
@@ -588,12 +591,25 @@ func (w *Walker) executeLLMStage(ctx context.Context, st Stage, tech string, opt
 		{Role: "user", Content: stageCtx.UserPrompt},
 	}
 
+	stageCallCtx := withStageLabel(ctx, st.Name)
 	for attempt := 1; attempt <= w.maxFormatAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 
-		resp, err := w.llm(ctx, messages)
+		resp, err := w.llm(stageCallCtx, messages)
+		for _, sess := range resp.Thinking {
+			if strings.TrimSpace(sess.Content) == "" {
+				continue
+			}
+			if sess.ID == "" {
+				sess.ID = uuid.NewString()
+			}
+			if sess.Label == "" {
+				sess.Label = st.Name
+			}
+			acc.Thinking = append(acc.Thinking, sess)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()

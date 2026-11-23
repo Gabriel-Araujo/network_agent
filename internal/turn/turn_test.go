@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -151,16 +152,32 @@ func (f *fakeLLM) start(t *testing.T) *httptest.Server {
 		case "/responses":
 			body, _ := io.ReadAll(r.Body)
 			f.lastResponseBody = body
+			var reqMeta struct {
+				Stream bool `json:"stream"`
+			}
+			_ = json.Unmarshal(body, &reqMeta)
+			writeResp := func(payload string) {
+				if reqMeta.Stream {
+					var buf bytes.Buffer
+					if err := json.Compact(&buf, []byte(payload)); err == nil {
+						payload = buf.String()
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprintf(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":%s}\n\n", payload)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				io.WriteString(w, payload)
+			}
 			if (f.toolCall != "" || f.skillCall != "") && !f.toolCallServed {
 				f.toolCallServed = true
 				name, args := filetools.READ_TOOL_NAME, `{"filePath":"`+f.toolCall+`"}`
 				if f.skillCall != "" {
 					name, args = skills.ToolUseSkill, `{"skill_name":"`+f.skillCall+`"}`
 				}
-				w.Header().Set("Content-Type", "application/json")
-				io.WriteString(w, `{"id":"resp_tool","object":"response","created_at":0,"status":"completed","model":"test-model",
-					"output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"`+name+`","arguments":`+
-					strconv.Quote(args)+`,"status":"completed"}],
+				writeResp(`{"id":"resp_tool","object":"response","created_at":0,"status":"completed","model":"test-model",
+					"output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"` + name + `","arguments":` +
+					strconv.Quote(args) + `,"status":"completed"}],
 					"parallel_tool_calls":false,"tool_choice":"auto","tools":[]}`)
 				return
 			}
@@ -169,12 +186,11 @@ func (f *fakeLLM) start(t *testing.T) *httptest.Server {
 				http.Error(w, `{"error":{"message":"boom"}}`, http.StatusInternalServerError)
 				return
 			}
-			w.Header().Set("Content-Type", "application/json")
-			io.WriteString(w, `{"id":"resp_1","object":"response","created_at":0,"status":"completed","model":"test-model",
-				"output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":`+
-				strconv.Quote(f.nextReply())+`,"annotations":[]}]}],
-				"usage":{"input_tokens":`+strconv.FormatInt(f.usage, 10)+`,"input_tokens_details":{"cached_tokens":0},
-				"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":`+strconv.FormatInt(f.usage, 10)+`},
+			writeResp(`{"id":"resp_1","object":"response","created_at":0,"status":"completed","model":"test-model",
+				"output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":` +
+				strconv.Quote(f.nextReply()) + `,"annotations":[]}]}],
+				"usage":{"input_tokens":` + strconv.FormatInt(f.usage, 10) + `,"input_tokens_details":{"cached_tokens":0},
+				"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":` + strconv.FormatInt(f.usage, 10) + `},
 				"parallel_tool_calls":false,"tool_choice":"auto","tools":[]}`)
 		default:
 			http.NotFound(w, r)

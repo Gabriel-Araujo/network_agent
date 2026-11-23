@@ -8,6 +8,7 @@ export type {
   Conversation,
   MermaidFailure,
   MermaidReplacement,
+  ThinkingSession,
   TokenUsage,
   ToolCall,
 } from '../bindings/github.com/Gabriel-Araujo/network_agent/internal/history/models'
@@ -25,6 +26,7 @@ import type {
   AgentError,
   Conversation,
   Message as GoMessage,
+  ThinkingSession,
   TokenUsage,
   ToolCall,
 } from '../bindings/github.com/Gabriel-Araujo/network_agent/internal/history/models'
@@ -68,6 +70,15 @@ export interface MermaidRepair {
   usage?: TokenUsage | null
 }
 
+/**
+ * Sessão individual de raciocínio ("Thinking") projetada para a tela.
+ * `streaming` existe apenas enquanto o turno está em voo; no disco fica só
+ * `id`, `label` e `content` (e nunca volta ao provedor nos turnos seguintes).
+ */
+export interface UiThinkingSession extends ThinkingSession {
+  streaming?: boolean
+}
+
 export interface Message {
   id: string
   persistentId?: string
@@ -79,6 +90,7 @@ export interface Message {
   tokens?: number
   usage?: TokenUsage | null
   toolCalls?: ToolCall[]
+  thinking?: UiThinkingSession[]
   error?: AgentError | null
   /**
    * Quem respondeu o turno: o Subagente (`teacher`, `builder`, `modifier`,
@@ -190,6 +202,13 @@ export function toUiMessages(msgs: GoMessage[] | null | undefined): Message[] {
     role: m.role as string as Role,
     status: m.status as string as MsgStatus,
     mermaidRepair: m.mermaidRepair as MermaidRepair | null | undefined,
+    thinking: m.thinking?.length
+      ? m.thinking.map((s) => ({
+          id: s.id,
+          ...(s.label ? { label: s.label } : {}),
+          content: s.content,
+        }))
+      : undefined,
     time: m.time ? formatTs(m.time) : undefined,
   }))
   for (let i = 0; i < out.length; i++) {

@@ -355,6 +355,9 @@ func (a *App) AskAgent(convID, prompt string) (history.Conversation, error) {
 			a.loadTurnState(convID),
 			turn.WithConversationID(convID),
 			turn.WithStatusFunc(a.emitStatus),
+			turn.WithThinkingFunc(func(ev turn.ThinkingEvent) {
+				a.emitThinking(convID, ev)
+			}),
 		)
 	}
 
@@ -365,7 +368,7 @@ func (a *App) AskAgent(convID, prompt string) (history.Conversation, error) {
 	logTurn(convID, out)
 
 	if err != nil {
-		return a.recordFailedTurn(convID, err, out.Warnings)
+		return a.recordFailedTurn(convID, err, out.Warnings, out.Thinking)
 	}
 	elapsed := time.Since(started)
 	win := <-window
@@ -382,6 +385,7 @@ func (a *App) AskAgent(convID, prompt string) (history.Conversation, error) {
 		Usage:     projectUsage(out.Usage, win, out.ContextPeak),
 		Subagent:  out.Subagent,
 		Warnings:  out.Warnings,
+		Thinking:  out.Thinking,
 	}
 	if agentMsg.Usage != nil {
 		agentMsg.Tokens = agentMsg.Usage.Output
@@ -420,16 +424,17 @@ func (a *App) AskAgent(convID, prompt string) (history.Conversation, error) {
 // como ficou no disco — o front-end mostra o erro pela mensagem. Se nem isso o
 // disco aceitar, o erro de disco é o que sobe.
 //
-// Os avisos de degradação do turno vão junto: a composição já pode ter
-// degradado (classificação que falhou, retrieval que não veio) antes de a
-// chamada ao LLM matar o turno, e esses avisos explicam o que o turno tentou.
-func (a *App) recordFailedTurn(convID string, cause error, warnings []string) (history.Conversation, error) {
+// Os avisos de degradação e eventuais sessões de Thinking já produzidas vão
+// junto: o turno pode ter raciocinado ou degradado antes de a chamada ao LLM
+// matar o turno, e isso fica visível ao usuário sem entrar no replay.
+func (a *App) recordFailedTurn(convID string, cause error, warnings []string, thinking []history.ThinkingSession) (history.Conversation, error) {
 	conv, err := a.store.Append(convID, history.Message{
 		ID:       uuid.NewString(),
 		Role:     history.RoleAgent,
 		Time:     history.NowStamp(),
 		Status:   history.StatusError,
 		Warnings: warnings,
+		Thinking: thinking,
 		Error: &history.AgentError{
 			What: "O provedor não completou o turno",
 			Why:  cause.Error(),

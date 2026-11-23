@@ -37,6 +37,8 @@ type Agent struct {
 	// protocol e se houve <recovered_context>). Só o Subagente de um turno o
 	// leva, posto por WithSkillTurn; o zero é "nada classificado".
 	skillTurn skills.Turn
+	// onThinking recebe eventos de thinking em tempo real durante ChatTurn.
+	onThinking ThinkingFunc
 }
 
 // WithSkillTurn devolve uma cópia deste Agent cujas ativações de skill sabem
@@ -45,6 +47,14 @@ type Agent struct {
 func (a *Agent) WithSkillTurn(turn skills.Turn) *Agent {
 	c := *a
 	c.skillTurn = turn
+	return &c
+}
+
+// WithThinkingFunc devolve uma cópia deste Agent que encaminha eventos de
+// thinking em tempo real para fn durante o turno.
+func (a *Agent) WithThinkingFunc(fn ThinkingFunc) *Agent {
+	c := *a
+	c.onThinking = fn
 	return &c
 }
 
@@ -70,6 +80,73 @@ func Init(client openai.Client, providerURL, apiKey, modelName string, modelCont
 		availableTools:   tools,
 		workspace:        workspace,
 		systemPrompt:     systemPrompt,
+	}
+}
+
+// ChatResult reúne a resposta final e os metadados acumulados ao longo de
+// todas as idas ao provedor durante um turno (inclusive rodadas de tool calls).
+type ChatResult struct {
+	Response        *responses.Response
+	Text            string
+	Reports         []tools.Report
+	SkillsActivated []string
+	Thinking        []history.ThinkingSession
+}
+
+// ChatTurn envia um turno ao provedor em streaming e devolve a resposta final
+// junto com as falhas de tool, skills ativadas e todas as sessões de thinking
+// coletadas em cada ida ao provedor (mesmo se uma rodada posterior falhar).
+func (a *Agent) ChatTurn(ctx context.Context, transcript []history.Message, userMessage string) (ChatResult, error) {
+	input := a.buildInput(transcript, userMessage)
+	var out ChatResult
+
+	for {
+		sr, err := StreamResponse(ctx, a.Client, responses.ResponseNewParams{
+			Model: a.ModelName,
+			Input: responses.ResponseNewParamsInputUnion{OfInputItemList: input},
+			Tools: a.availableTools,
+		}, "", a.onThinking)
+		out.Thinking = append(out.Thinking, sr.Thinking...)
+		if err != nil {
+			return out, err
+		}
+
+		resp := sr.Response
+		var calls, results []responses.ResponseInputItemUnionParam
+
+		for _, item := range resp.Output {
+			if item.Type != "function_call" {
+				// Itens de mensagem e de reasoning ficam de fora do reenvio: o
+				// texto final volta ao chamador, o transcript do próximo turno
+				// vem do Store (sem thinking), e thinking nunca volta ao modelo.
+				continue
+			}
+
+			call := item.AsFunctionCall()
+			calls = append(calls, responses.ResponseInputItemParamOfFunctionCall(call.Arguments, call.CallID, call.Name))
+			result, failed := a.callTool(ctx, call)
+			results = append(results, result)
+			out.Reports = append(out.Reports, failed...)
+
+			// A ativação só conta depois do dispatch, e só quando ele
+			// entregou o corpo: a tool que este Agent não oferece é
+			// recusada sem falha nenhuma (a.offers), e uma skill fora do
+			// registry volta como falha. Registrar a intenção em vez da
+			// entrega diria "ativou" num turno em que o modelo nunca leu
+			// a regra — o oposto do que a linha existe para medir.
+			if skill := skills.ActivatedSkill(call); skill != "" && a.offers(call.Name) && len(failed) == 0 {
+				out.SkillsActivated = append(out.SkillsActivated, skill)
+			}
+		}
+
+		if len(calls) == 0 {
+			out.Response = resp
+			out.Text = sr.Text
+			return out, nil
+		}
+
+		input = append(input, calls...)
+		input = append(input, results...)
 	}
 }
 
@@ -100,54 +177,8 @@ func Init(client openai.Client, providerURL, apiKey, modelName string, modelCont
 // não há estado no servidor, cada volta reenvia o que já foi trocado: o input
 // acumulado mais as chamadas e os resultados desta resposta.
 func (a *Agent) Chat(ctx context.Context, transcript []history.Message, userMessage string) (*responses.Response, []tools.Report, []string, error) {
-	input := a.buildInput(transcript, userMessage)
-	var failures []tools.Report
-	var activated []string
-
-	for {
-		resp, err := a.Client.Responses.New(ctx, responses.ResponseNewParams{
-			Model: a.ModelName,
-			Input: responses.ResponseNewParamsInputUnion{OfInputItemList: input},
-			Tools: a.availableTools,
-		})
-		if err != nil {
-			return nil, failures, activated, err
-		}
-
-		var calls, results []responses.ResponseInputItemUnionParam
-
-		for _, item := range resp.Output {
-			if item.Type != "function_call" {
-				// Itens de mensagem ficam de fora do reenvio: o texto final é
-				// o que volta ao chamador, e o transcript do próximo turno vem
-				// do Store, não daqui.
-				continue
-			}
-
-			call := item.AsFunctionCall()
-			calls = append(calls, responses.ResponseInputItemParamOfFunctionCall(call.Arguments, call.CallID, call.Name))
-			result, failed := a.callTool(ctx, call)
-			results = append(results, result)
-			failures = append(failures, failed...)
-
-			// A ativação só conta depois do dispatch, e só quando ele
-			// entregou o corpo: a tool que este Agent não oferece é
-			// recusada sem falha nenhuma (a.offers), e uma skill fora do
-			// registry volta como falha. Registrar a intenção em vez da
-			// entrega diria "ativou" num turno em que o modelo nunca leu
-			// a regra — o oposto do que a linha existe para medir.
-			if skill := skills.ActivatedSkill(call); skill != "" && a.offers(call.Name) && len(failed) == 0 {
-				activated = append(activated, skill)
-			}
-		}
-
-		if len(calls) == 0 {
-			return resp, failures, activated, nil
-		}
-
-		input = append(input, calls...)
-		input = append(input, results...)
-	}
+	res, err := a.ChatTurn(ctx, transcript, userMessage)
+	return res.Response, res.Reports, res.SkillsActivated, err
 }
 
 // buildInput monta o input de um turno: o system prompt, o transcript e a

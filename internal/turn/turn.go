@@ -116,6 +116,12 @@ type Outcome struct {
 	// and a drawing turn with nothing here is an order that did not land
 	// (.agent/ui/issues/32-o-generico-desenha-sem-a-skill.md).
 	SkillsActivated []string
+
+	// Thinking records each reasoning session emitted by the model while
+	// answering this turn (single-turn Subagente rounds, Mermaid re-ask, or
+	// Builder Pipeline LLM stages), in chronological order and never merged.
+	// Saved in history for user visibility, never re-sent to the model.
+	Thinking []history.ThinkingSession
 }
 
 // Run composes and runs one turn for the given transcript and input, and
@@ -200,7 +206,7 @@ func Run(ctx context.Context, agent *agentapi.Agent, transcript []history.Messag
 	}
 	out.Subagent = subagent
 
-	return completeSingleTurn(ctx, agent, turnAgent, classification, transcript, input, state, out)
+	return completeSingleTurn(ctx, agent, turnAgent, classification, transcript, input, state, out, cfg.thinkingFunc)
 }
 
 func completeSingleTurn(
@@ -212,6 +218,7 @@ func completeSingleTurn(
 	input string,
 	state State,
 	out Outcome,
+	thinkingFn agentapi.ThinkingFunc,
 ) (Outcome, State, error) {
 	// Skip rule: the retrieval only runs when the RAG classification differs
 	// from the previous turn; skipped, the context is the last real
@@ -245,18 +252,24 @@ func completeSingleTurn(
 	// needs both facts to deliver the pack of the turn's protocol and say how
 	// far the retrieval reached (.agent/frr-file-builder/issues/06-decidir-como-o-pack-chega-ao-modelo.md).
 	turnAgent = turnAgent.WithSkillTurn(skills.Turn{Protocol: out.Filters.Protocol, Retrieved: recovered != ""})
+	if thinkingFn != nil {
+		turnAgent = turnAgent.WithThinkingFunc(thinkingFn)
+	}
 
-	// As falhas de tool do Chat são drenadas antes do erro, não depois: a
-	// lista é o que aconteceu no turno, e uma tool pode ter falhado no
-	// caminho de um turno que o provedor derrubou depois (ticket 18, §4).
-	resp, reports, activated, err := turnAgent.Chat(ctx, transcript, out.Prompt)
-	warnReports(&out, reports)
-	out.SkillsActivated = append(out.SkillsActivated, activated...)
+	// As falhas de tool e as sessões de Thinking do Chat são drenadas antes do
+	// erro, não depois: uma tool ou sessão de raciocínio pode ter acontecido
+	// antes de o provedor derrubar o turno (ticket 18, §4).
+	chatRes, err := turnAgent.ChatTurn(ctx, transcript, out.Prompt)
+	warnReports(&out, chatRes.Reports)
+	out.SkillsActivated = append(out.SkillsActivated, chatRes.SkillsActivated...)
+	out.Thinking = append(out.Thinking, chatRes.Thinking...)
 	if err != nil {
 		return out, state, err
 	}
-	out.Text = resp.OutputText()
-	out.Usage = resp.Usage
+	out.Text = chatRes.Text
+	if chatRes.Response != nil {
+		out.Usage = chatRes.Response.Usage
+	}
 
 	recheckMermaid(ctx, turnAgent, transcript, &out)
 
@@ -316,9 +329,10 @@ func recheckMermaid(ctx context.Context, turnAgent *agentapi.Agent, transcript [
 	// As falhas do re-ask entram no mesmo campo da chamada final, e o dedup
 	// é o que impede a mesma recusa de aparecer duas vezes quando o modelo
 	// repete a tool na segunda tentativa.
-	resp, reports, activated, err := turnAgent.Chat(ctx, retryTranscript, mermaidNotice(first))
-	warnReports(out, reports)
-	out.SkillsActivated = append(out.SkillsActivated, activated...)
+	chatRes, err := turnAgent.ChatTurn(ctx, retryTranscript, mermaidNotice(first))
+	warnReports(out, chatRes.Reports)
+	out.SkillsActivated = append(out.SkillsActivated, chatRes.SkillsActivated...)
+	out.Thinking = append(out.Thinking, chatRes.Thinking...)
 	if err != nil {
 		out.Warnings = append(out.Warnings, fmt.Sprintf("diagram block faulted (%s, line %d) and the re-ask failed — shipping the first reply: %v", first[0].Violation, first[0].Line, err))
 		return
@@ -326,14 +340,16 @@ func recheckMermaid(ctx context.Context, turnAgent *agentapi.Agent, transcript [
 
 	// The turn consumed both calls, so Usage is their sum: a meter that
 	// under-reports is the one that lets the window overflow.
-	out.Usage = sumUsage(out.Usage, resp.Usage)
+	if chatRes.Response != nil {
+		out.Usage = sumUsage(out.Usage, chatRes.Response.Usage)
+	}
 
-	retried := scanMermaid(resp.OutputText())
+	retried := scanMermaid(chatRes.Text)
 	if !shippable(retried) {
 		out.Warnings = append(out.Warnings, fmt.Sprintf("diagram block faulted (%s, line %d) in two attempts — shipping the first reply", first[0].Violation, first[0].Line))
 		return
 	}
-	out.Text = resp.OutputText()
+	out.Text = chatRes.Text
 	out.MermaidBlocks = retried
 }
 

@@ -256,6 +256,39 @@ function App() {
     return () => window.clearTimeout(connectionTimer.current)
   }, [bridge, loadConversations, refreshContextWindow, pollConnection])
 
+  // Sessão de Thinking em tempo real: cada sessionId vira um elemento próprio
+  // na lista da bolha ao vivo (nunca concatena sessões distintas, mesmo seguidas).
+  const appendThinking = useCallback(
+    (payload: any) => {
+      const convId = payload?.conversationId
+      const sessionId = payload?.sessionId
+      if (!convId || !sessionId) return
+      const label = typeof payload?.label === 'string' && payload.label ? payload.label : undefined
+      const delta = typeof payload?.delta === 'string' ? payload.delta : ''
+      const done = !!payload?.done
+      patchTurn(convId, (m) => {
+        if (m.status !== 'streaming') return m
+        const list = m.thinking ?? []
+        const idx = list.findIndex((s) => s.id === sessionId)
+        if (idx >= 0) {
+          const cur = list[idx]
+          const next = {
+            ...cur,
+            label: label ?? cur.label,
+            content: cur.content + delta,
+            streaming: !done,
+          }
+          return { ...m, thinking: [...list.slice(0, idx), next, ...list.slice(idx + 1)] }
+        }
+        return {
+          ...m,
+          thinking: [...list, { id: sessionId, label, content: delta, streaming: !done }],
+        }
+      })
+    },
+    [patchTurn],
+  )
+
   // Token do turno em voo, na aba da Conversa dele, focada ou não.
   const appendToken = useCallback(
     (payload: any) => {
@@ -274,7 +307,15 @@ function App() {
   const onAgentDone = useCallback(
     (payload: any) => {
       if (!payload?.conversationId) return
-      patchTurn(payload.conversationId, (m) => (m.status === 'streaming' ? { ...m, status: 'done' } : m))
+      patchTurn(payload.conversationId, (m) =>
+        m.status === 'streaming'
+          ? {
+              ...m,
+              status: 'done',
+              thinking: m.thinking?.map((s) => (s.streaming ? { ...s, streaming: false } : s)),
+            }
+          : m,
+      )
     },
     [patchTurn],
   )
@@ -292,8 +333,8 @@ function App() {
       patchTab(conv.id, (prev) => {
         const disk = toUiMessages(conv.messages)
         // Balão do turno ao vivo mantém o id que já está na tela quando
-        // role+conteúdo batem: trocar a chave remontaria o balão e a animação
-        // de entrada rodaria de novo sobre texto que já estava visível. O id
+        // role+conteúdo batem: trocar a chave remontaria o balão (e fecharia
+        // accordions de Thinking abertos pelo usuário durante o turno). O id
         // persistido segue no `persistentId` — é ele que o reparo de diagrama
         // usa para falar com a ponte (o id da tela é só uma chave de render).
         for (let i = 0; i < prev.length && i < disk.length; i++) {
@@ -320,6 +361,7 @@ function App() {
       patchTurn(convId, (m) => ({
         ...m,
         status: 'error',
+        thinking: m.thinking?.map((s) => (s.streaming ? { ...s, streaming: false } : s)),
         error: { what: be.what, why: be.why, next: be.next },
       }))
     },
@@ -338,18 +380,18 @@ function App() {
     [patchTab],
   )
 
-  // Streaming do agente (Go -> UI). Os eventos levam a conversa e a mensagem;
-  // só estes dois têm produtor no Go — o `agent:toolcall` escutado aqui nunca
-  // teve produtor e saiu (tool calls da UI vêm do transcript do disco).
+  // Streaming do agente (Go -> UI): Thinking em tempo real + tokens finais + done.
   useEffect(() => {
     if (bridge !== 'ready') return
+    const offThinking = Events.On('agent:thinking', (e) => appendThinking(e.data))
     const offToken = Events.On('agent:token', (e) => appendToken(e.data))
     const offDone = Events.On('agent:done', (e) => onAgentDone(e.data))
     return () => {
+      offThinking()
       offToken()
       offDone()
     }
-  }, [bridge, appendToken, onAgentDone])
+  }, [bridge, appendThinking, appendToken, onAgentDone])
 
   // Envia pela aba `key` (a Início ou uma Conversa). Um turno por vez no app:
   // enquanto ele roda, o envio fica bloqueado em todas as abas.

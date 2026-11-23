@@ -136,6 +136,17 @@ func (f *fakeProvider) handler(w http.ResponseWriter, r *http.Request) {
 		resp["usage"] = map[string]any{"input_tokens": 11, "output_tokens": 7, "total_tokens": 18}
 	}
 
+	if stream, _ := body["stream"].(bool); stream {
+		raw, err := json.Marshal(resp)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":"+string(raw)+"}\n\n")
+		return
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(resp); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -273,11 +284,16 @@ func trocaOTurno(t *testing.T, fake composicao) {
 // sem retrieval, sem scanner de Mermaid — o provedor de mentira recebe o
 // transcript e o prompt como os recebia antes da composição entrar.
 func turnoSoDoChat(ctx context.Context, ag *agent.Agent, transcript []history.Message, input string, state turn.State) (turn.Outcome, turn.State, error) {
-	resp, _, _, err := ag.Chat(ctx, transcript, input)
+	res, err := ag.ChatTurn(ctx, transcript, input)
+	out := turn.Outcome{Prompt: input, Thinking: res.Thinking}
 	if err != nil {
-		return turn.Outcome{Prompt: input}, state, err
+		return out, state, err
 	}
-	return turn.Outcome{Text: resp.OutputText(), Prompt: input, Usage: resp.Usage}, state, nil
+	out.Text = res.Text
+	if res.Response != nil {
+		out.Usage = res.Response.Usage
+	}
+	return out, state, nil
 }
 
 // codigoDoErro exige que o erro seja o JSON estruturado da ponte e devolve o
