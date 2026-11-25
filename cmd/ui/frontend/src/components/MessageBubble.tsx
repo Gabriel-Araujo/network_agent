@@ -1,4 +1,9 @@
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  Accordion,
+  AccordionItem,
+  AccordionItemPanel,
+  AccordionItemTitle,
   Content,
   Disclosure,
   DisclosurePanel,
@@ -14,13 +19,14 @@ import FileText from '@react-spectrum/s2/icons/FileText'
 import GlobeGrid from '@react-spectrum/s2/icons/GlobeGrid'
 import Search from '@react-spectrum/s2/icons/Search'
 import Visibility from '@react-spectrum/s2/icons/Visibility'
-import { Message, ToolCall, contextOrigin } from '../types'
+import { Message, ToolCall, UiThinkingSession, contextOrigin } from '../types'
 import Markdown from './Markdown'
 import { mono } from './CodeBlock'
 
 // As bolhas da Conversa (docs/FRONTEND.md, Componentes): a do usuário é própria;
-// o agente fala sem bolha, na largura da coluna. Tool call e "Mostrar resposta
-// original" são `Disclosure`, o erro e os Avisos são `InlineAlert`.
+// o agente fala sem bolha, na largura da coluna. Cada sessão de Thinking é um
+// `Accordion` separado e recolhido por padrão; tool call e "Mostrar resposta
+// original" são `Disclosure`; o erro e os Avisos são `InlineAlert`.
 
 const userCol = style({
   display: 'flex',
@@ -60,6 +66,37 @@ const usageRow = style({
 const usageOwn = style({ justifyContent: 'end' })
 const num = style({ fontWeight: 'bold', color: 'neutral' })
 const help = style({ cursor: 'help' })
+
+const thinkingList = style({
+  display: 'flex',
+  flexDirection: 'column',
+  gap: 8,
+  marginBottom: 12,
+})
+const thinkingHeader = style({
+  display: 'inline-flex',
+  alignItems: 'center',
+  gap: 8,
+})
+const thinkingState = style({
+  display: 'inline-flex',
+  alignItems: 'center',
+  gap: 4,
+  font: 'ui-sm',
+  fontWeight: 'normal',
+  color: 'neutral-subdued',
+})
+const thinkingBody = style({
+  maxHeight: '[320px]',
+  overflowY: 'auto',
+})
+const thinkingLive = style({
+  font: 'ui',
+  lineHeight: 'body',
+  color: 'neutral',
+  whiteSpace: 'pre-wrap',
+  wordBreak: 'break-word',
+})
 
 const tools = style({ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 12 })
 const toolTitle = style({
@@ -101,7 +138,131 @@ const ACTION_ICONS: Record<string, React.ReactNode> = {
   eye: <Visibility styles={icon} />,
 }
 
-function ToolCallCard({ tc }: { tc: ToolCall }) {
+const EMPTY_KEYS: readonly string[] = []
+// Transição de altura do Disclosure do S2 dura 150 ms; aguarda 200 ms antes de
+// desmontar o conteúdo ao recolher para preservar a animação de fechamento.
+const COLLAPSE_UNMOUNT_MS = 200
+
+/**
+ * Uma sessão individual de Thinking em seu próprio `Accordion` (`isQuiet`),
+ * recolhido por padrão.
+ *
+ * O corpo só é montado quando o painel está expandido (lazy): enquanto
+ * recolhido, nenhum Markdown é parseado nem nós DOM extras ficam montados.
+ * Se o usuário expande durante o streaming, o texto ao vivo vai direto em
+ * `pre-wrap` (O(1) sem re-parsear Markdown a cada frame) e vira `Markdown`
+ * formatado assim que a sessão termina (`Concluído`).
+ */
+export const ThinkingSessionItem = memo(function ThinkingSessionItem({
+  session,
+  defaultExpanded = false,
+}: {
+  session: UiThinkingSession
+  defaultExpanded?: boolean
+}) {
+  const [expanded, setExpanded] = useState(defaultExpanded)
+  const [closing, setClosing] = useState(false)
+  const closeTimer = useRef<number | undefined>(undefined)
+  const frozenRef = useRef<{ content: string; streaming: boolean }>({
+    content: session.content,
+    streaming: !!session.streaming,
+  })
+
+  if (expanded) {
+    frozenRef.current = { content: session.content, streaming: !!session.streaming }
+  }
+
+  useEffect(() => () => window.clearTimeout(closeTimer.current), [])
+
+  const expandedKeys = useMemo(
+    () => (expanded ? [session.id] : EMPTY_KEYS),
+    [expanded, session.id],
+  )
+
+  const handleExpandedChange = useCallback(
+    (keys: Set<string | number>) => {
+      const next = keys.has(session.id)
+      window.clearTimeout(closeTimer.current)
+      if (next) {
+        setClosing(false)
+        setExpanded(true)
+      } else {
+        setExpanded(false)
+        setClosing(true)
+        closeTimer.current = window.setTimeout(() => setClosing(false), COLLAPSE_UNMOUNT_MS)
+      }
+    },
+    [session.id],
+  )
+
+  const showBody = expanded || closing
+  const body = expanded
+    ? { content: session.content, streaming: !!session.streaming }
+    : frozenRef.current
+
+  return (
+    <Accordion
+      isQuiet
+      size="S"
+      density="compact"
+      expandedKeys={expandedKeys}
+      onExpandedChange={handleExpandedChange}
+      data-thinking-id={session.id}
+    >
+      <AccordionItem id={session.id}>
+        <AccordionItemTitle>
+          <span className={thinkingHeader}>
+            <span>{session.label ? `Thinking · ${session.label}` : 'Thinking'}</span>
+            {session.streaming ? (
+              <span className={thinkingState} role="status" data-thinking-state="running">
+                <ProgressCircle size="S" isIndeterminate aria-label="Pensando" />
+                <span>Pensando…</span>
+              </span>
+            ) : (
+              <span className={thinkingState} data-thinking-state="done">
+                <CheckmarkCircle styles={doneIcon} aria-hidden="true" />
+                <span>Concluído</span>
+              </span>
+            )}
+          </span>
+        </AccordionItemTitle>
+        <AccordionItemPanel>
+          {showBody ? (
+            <div className={thinkingBody}>
+              {body.streaming ? (
+                <div className={thinkingLive} data-thinking-live="">
+                  {body.content}
+                </div>
+              ) : (
+                <Markdown content={body.content} />
+              )}
+            </div>
+          ) : null}
+        </AccordionItemPanel>
+      </AccordionItem>
+    </Accordion>
+  )
+})
+
+/**
+ * Renderiza cada sessão de Thinking em seu próprio `Accordion` (`isQuiet`)
+ * independente e recolhido por padrão — mesmo quando há sessões consecutivas.
+ */
+const ThinkingSessions = memo(function ThinkingSessions({
+  sessions,
+}: {
+  sessions: UiThinkingSession[]
+}) {
+  return (
+    <div className={thinkingList}>
+      {sessions.map((s) => (
+        <ThinkingSessionItem key={s.id} session={s} />
+      ))}
+    </div>
+  )
+})
+
+const ToolCallCard = memo(function ToolCallCard({ tc }: { tc: ToolCall }) {
   return (
     <Disclosure isQuiet size="S" density="compact">
       <DisclosureTitle>
@@ -118,7 +279,7 @@ function ToolCallCard({ tc }: { tc: ToolCall }) {
       </DisclosurePanel>
     </Disclosure>
   )
-}
+})
 
 function ThinkingIndicator() {
   return (
@@ -202,7 +363,7 @@ function WarningList({ warnings }: { warnings: string[] }) {
   )
 }
 
-export default function MessageBubble({ message }: { message: Message }) {
+const MessageBubble = memo(function MessageBubble({ message }: { message: Message }) {
   if (message.role === 'user') {
     return (
       <div className={userCol} data-msg-id={message.id}>
@@ -219,11 +380,16 @@ export default function MessageBubble({ message }: { message: Message }) {
     ? repair.correctedContent : message.content
   const isEmpty = content.trim() === ''
   const warnings = message.warnings?.length ? <WarningList warnings={message.warnings} /> : null
+  const thinkingBlocks = message.thinking?.length ? (
+    <ThinkingSessions sessions={message.thinking} />
+  ) : null
+  const hasRunningThinking = !!message.thinking?.some((s) => s.streaming)
 
   return (
     <div className={agentCol} data-msg-id={message.id}>
       {message.error ? (
         <>
+          {thinkingBlocks}
           <InlineAlert variant="negative" styles={alertWide}>
             <Heading>{message.error.what}</Heading>
             <Content>
@@ -245,6 +411,8 @@ export default function MessageBubble({ message }: { message: Message }) {
               uma conversa gravada antes de o autor existir. */}
           {!streaming && <span className={author}>{message.subagent || 'Agente'}</span>}
 
+          {thinkingBlocks}
+
           {message.toolCalls && message.toolCalls.length > 0 && (
             <div className={tools}>
               {message.toolCalls.map((tc) => (
@@ -254,7 +422,7 @@ export default function MessageBubble({ message }: { message: Message }) {
           )}
 
           {isEmpty && streaming ? (
-            <ThinkingIndicator />
+            hasRunningThinking ? null : <ThinkingIndicator />
           ) : (
             <Markdown content={content} streaming={streaming} />
           )}
@@ -288,4 +456,6 @@ export default function MessageBubble({ message }: { message: Message }) {
       )}
     </div>
   )
-}
+})
+
+export default MessageBubble

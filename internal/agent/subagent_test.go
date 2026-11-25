@@ -21,13 +21,14 @@ import (
 // file tools plus read_skill_file — without the subagent tool (no nesting).
 // The use_skill each name gets is TestSubagentSkillActivationNarrowedToThePrompt's.
 func TestForSubagentMountsTheConfiguration(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
 	root := t.TempDir()
 	dir := filepath.Join(root, "modifier")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatalf("creating the subagent folder: %v", err)
 	}
-	const config = "# System Prompt — Modifier\n\nYou are the Modifier."
-	if err := os.WriteFile(filepath.Join(dir, "AGENT.md"), []byte(config), 0o644); err != nil {
+	const prompt = "# System Prompt — Modifier\n\nYou are the Modifier."
+	if err := os.WriteFile(filepath.Join(dir, "AGENT.md"), []byte(prompt), 0o644); err != nil {
 		t.Fatalf("writing AGENT.md: %v", err)
 	}
 
@@ -39,8 +40,8 @@ func TestForSubagentMountsTheConfiguration(t *testing.T) {
 	if sub == base {
 		t.Fatal("returned the generic agent itself instead of a subagent copy")
 	}
-	if sub.systemPrompt != config {
-		t.Errorf("system prompt %q, want %q", sub.systemPrompt, config)
+	if sub.systemPrompt != prompt {
+		t.Errorf("system prompt %q, want %q", sub.systemPrompt, prompt)
 	}
 	if sub.ModelName != "model" {
 		t.Errorf("model %q, want %q — the Subagente inherits the connection", sub.ModelName, "model")
@@ -98,6 +99,7 @@ func TestForSubagentExplicitErrors(t *testing.T) {
 // deleting a row of that table fails this test instead of agreeing with it.
 // None of them gets the subagent tool.
 func TestSubagentToolsetDeniesTheWriteTools(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
 	root := t.TempDir()
 	for _, name := range []string{"builder", "modifier", "teacher", "illustrator"} {
 		dir := filepath.Join(root, name)
@@ -178,6 +180,8 @@ func toolNames(toolset []responses.ToolUnionParam) []string {
 // This is the call the live drive of ticket 07 found reaching into the source
 // tree through runtime.Caller.
 func TestForSubagentResolvesInTheMirror(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
+
 	sub, err := (&Agent{ModelName: "model"}).ForSubagent("teacher")
 	if err != nil {
 		t.Fatalf("ForSubagent(teacher): %v", err)

@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef } from 'react'
 import { style } from '@react-spectrum/s2/style' with { type: 'macro' }
 import { Message } from '../types'
 import MessageBubble from './MessageBubble'
@@ -31,30 +31,65 @@ const col = style({
   paddingBottom: 32,
 })
 
+const BOTTOM_THRESHOLD_PX = 80
+
 interface ChatAreaProps {
   messages: Message[]
   isWorking: boolean
 }
 
-export default function ChatArea({ messages, isWorking }: ChatAreaProps) {
+const ChatArea = memo(function ChatArea({ messages, isWorking }: ChatAreaProps) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
+  const atBottomRef = useRef(true)
+  const prevLenRef = useRef(messages.length)
+  const prevUserRef = useRef<Message[]>([])
+
+  const onScroll = useCallback(() => {
+    const el = scrollRef.current
+    if (!el) return
+    atBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= BOTTOM_THRESHOLD_PX
+  }, [])
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+    const el = scrollRef.current
+    const grew = messages.length > prevLenRef.current
+    prevLenRef.current = messages.length
+
+    if (grew) {
+      atBottomRef.current = true
+      bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+      return
+    }
+    if (!el || !atBottomRef.current) return
+    // Durante o streaming, acompanha o fim sem reiniciar animação `smooth` a cada delta.
+    const target = el.scrollHeight - el.clientHeight
+    if (target > el.scrollTop + 1) {
+      el.scrollTop = el.scrollHeight
+    }
   }, [messages, isWorking])
 
   // rola até uma mensagem específica (usado pelo navegador de perguntas)
-  const navigateTo = (id: string) => {
+  const navigateTo = useCallback((id: string) => {
     const el = scrollRef.current?.querySelector(`[data-msg-id="${id}"]`)
     el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
-  }
+  }, [])
 
-  const userMessages = messages.filter((m) => m.role === 'user')
+  // Mantém a mesma referência enquanto a lista de perguntas do usuário não muda
+  // (deltas do agente não alteram mensagens `user`).
+  const userMessages = useMemo(() => {
+    const next = messages.filter((m) => m.role === 'user')
+    const prev = prevUserRef.current
+    if (prev.length === next.length && prev.every((m, i) => m.id === next[i].id && m.content === next[i].content)) {
+      return prev
+    }
+    prevUserRef.current = next
+    return next
+  }, [messages])
 
   return (
     <section className={chat} aria-label="Conversa">
-      <div className={scroll} ref={scrollRef}>
+      <div className={scroll} ref={scrollRef} onScroll={onScroll}>
         <div className={col}>
           {messages.map((m) => (
             <MessageBubble key={m.id} message={m} />
@@ -66,4 +101,7 @@ export default function ChatArea({ messages, isWorking }: ChatAreaProps) {
       <QuestionNav userMessages={userMessages} onNavigate={navigateTo} />
     </section>
   )
-}
+})
+
+export default ChatArea
+

@@ -37,11 +37,15 @@ router bgp <local AS>
 
 The shape generalizes by these rules:
 
-- every line that configures a neighbor repeats `neighbor <peer address>`. FRR has no
-  neighbor sub-mode: a bare `description`, `activate` or `prefix-list` line is not a valid
-  command;
-- `remote-as` and `description` go at the `router bgp` level; `activate`, `prefix-list`,
-  `maximum-prefix` and every `network` line go inside the address-family. Policy written at
+- every line that configures a neighbor repeats `neighbor <peer address>`, and each line sets
+  **one** attribute only. FRR has neither a neighbor sub-mode nor chained neighbor attributes:
+  a bare `description` / `activate` / `prefix-list` line is invalid, and combining two
+  attributes on one line (such as `neighbor <ip> remote-as <ASN> description ...`) is also
+  invalid — put `remote-as`, `description`, `update-source`, `bfd`, `activate`, and
+  `route-reflector-client` on separate lines;
+- `remote-as`, `description`, `update-source`, `ttl-security`, and `bfd` go at the `router bgp`
+  level; `activate`, `route-reflector-client`, `prefix-list`, `maximum-prefix`, and every
+  `network` line go inside `address-family ipv4 unicast` (never before it or after closing `router bgp` with `exit`). Policy written at
   the global level silently does nothing, and a `network` line outside an address-family is
   not a valid command;
 - every neighbor gets its own `activate` in the address-family it uses: without it the session

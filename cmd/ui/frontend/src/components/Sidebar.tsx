@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { memo, useState } from 'react'
 import { Button as RacButton, GridList, GridListItem } from 'react-aria-components'
 import {
   Accordion,
@@ -184,7 +184,7 @@ interface SidebarProps {
   onDismissError: () => void
 }
 
-export default function Sidebar({
+const Sidebar = memo(function Sidebar({
   expanded,
   conversations,
   activeId,
@@ -396,4 +396,7 @@ export default function Sidebar({
       </DialogContainer>
     </div>
   )
-}
+})
+
+export default Sidebar
+

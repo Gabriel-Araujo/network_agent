@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import { ActionButton, Link, ToastQueue, Tooltip, TooltipTrigger } from '@react-spectrum/s2'
 import { iconStyle, style } from '@react-spectrum/s2/style' with { type: 'macro' }
 import Close from '@react-spectrum/s2/icons/Close'
@@ -133,7 +133,7 @@ interface LogDrawerProps {
   onClose: () => void
 }
 
-export default function LogDrawer({ open, onClose }: LogDrawerProps) {
+const LogDrawer = memo(function LogDrawer({ open, onClose }: LogDrawerProps) {
   const [lines, setLines] = useState<string[]>([])
   const [path, setPath] = useState('')
   const bodyRef = useRef<HTMLDivElement>(null)
@@ -223,4 +223,7 @@ export default function LogDrawer({ open, onClose }: LogDrawerProps) {
       </footer>
     </aside>
   )
-}
+})
+
+export default LogDrawer
+

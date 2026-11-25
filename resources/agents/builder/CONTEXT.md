@@ -3,17 +3,17 @@
 Produces FRRouting configuration files for one routing technology per run.
 One pipeline, one tech pack per run, six stages in numeric order.
 
-This file is the pipeline's map and its entry point. `AGENT.md` is the Builder's
-system prompt for a chat turn: a turn writes the configuration directly and runs
-none of these stages.
+This file is the pipeline's map and its entry point. `AGENT.md` is the fallback
+system prompt for a single-turn chat when no tech pack covers the requested
+technology.
 
 ## Folder Map
 
 ```
 builder/
-├── AGENT.md           (system prompt of a chat turn, outside the pipeline)
+├── AGENT.md           (single-turn fallback prompt, outside the pipeline)
 ├── CONTEXT.md         (you are here: start here for task routing)
-├── setup/             (onboarding questionnaire, run once)
+├── setup/             (onboarding questionnaire, defaults applied directly)
 ├── shared/            (cross-stage rules every LLM stage loads)
 └── stages/
     ├── 01-intent/     (request into structured briefing)
@@ -31,7 +31,7 @@ The tech packs live outside this folder, in the `frr-file-builder` skill:
 
 | Keyword | Action |
 |---------|--------|
-| `setup` | Run the onboarding questionnaire in `setup/questionnaire.md` |
+| `setup` | Report the active onboarding defaults in `setup/questionnaire.md` |
 | `status` | Show pipeline completion for every stage of the current run |
 
 ## Tech Pack Selection
@@ -70,6 +70,7 @@ Do not guess.
 |------|-------|
 | Any new config request | Tech Pack Selection above, then `stages/01-intent/CONTEXT.md` |
 | Resume after answering questions | `stages/01-intent/CONTEXT.md` |
+| Resume to revise a plan | `stages/03-plan/CONTEXT.md` |
 | Resume after approving a plan | `stages/04-render/CONTEXT.md` |
 | Validation failed, fix the artifact | `stages/04-render/CONTEXT.md` |
 
@@ -79,8 +80,8 @@ Do not guess.
 |----------|----------|----------|
 | Execution rules | `shared/execution-rules.md` | Boundaries, version of record, output register. Every LLM stage loads it |
 | Tech packs | `../skills/frr-file-builder/references/CONTEXT.md` | Routing into the per-technology reference collection, owned by the `frr-file-builder` skill |
-| Onboarding | `setup/questionnaire.md` | Agent level defaults, asked once, never per run |
-| Skills | `../skills/*/SKILL.md` | Executable procedures the script stages call |
+| Skill body | `../skills/frr-file-builder/SKILL.md` | Integrated header, block ordering, Shared objects, Secrets, and Warnings |
+| Onboarding | `setup/questionnaire.md` | Agent-level defaults |
 
 ## What to Load
 
@@ -93,9 +94,9 @@ is authoritative.
 | 01-intent | `shared/execution-rules.md`, tech pack `TECH.md` | syntax, examples, checklist: this stage writes no config |
 | 02-evidence | nothing, script stage | anything, no model runs here |
 | 03-plan | `shared/execution-rules.md`, tech pack `TECH.md` and `doctrine.md`, the `examples/` title list | syntax, example bodies: the plan names blocks and one shape, not commands |
-| 04-render | `shared/execution-rules.md`, tech pack `syntax.md`, the one example named by stage 03 | doctrine, questionnaire, every other example: those were settled in stage 03 |
+| 04-render | `shared/execution-rules.md`, `frr-file-builder/SKILL.md` rules, tech pack `syntax.md`, the one example named by stage 03 | doctrine, questionnaire, every other example: those were settled in stage 03 |
 | 05-validate | nothing, script stage | anything, no model runs here |
-| 06-review | `shared/execution-rules.md`, tech pack `checklist.md` | syntax, examples: the checklist is self-contained |
+| 06-review | `shared/execution-rules.md`, tech pack `checklist.md`, tech pack `TECH.md` `"Verification Commands"` | syntax, examples: the checklist is self-contained |
 
 ## Context Rule
 
@@ -105,7 +106,9 @@ CONTEXT.md declares. Reading on your own initiative is not allowed.
 ## Placeholders
 
 `{{TECH}}` in a stage Inputs table resolves to the tech pack slug chosen at
-the start of the run, for example `../skills/frr-file-builder/references/bgp/`.
+the start of the run, for example `bgp`, turning
+`../../../skills/frr-file-builder/references/{{TECH}}/` into
+`../../../skills/frr-file-builder/references/bgp/`.
 
 ## Stage Handoffs
 
@@ -115,10 +118,10 @@ picks up the edit.
 
 Definition and execution live in different trees. This folder is the
 definition: versioned, read only. Artifacts go to
-`.agent/runs/builder/<stage>/`, so a contract naming
-`../01-intent/brief.json` resolves to
-`.agent/runs/builder/01-intent/brief.json`, and an Outputs row naming
-`plan.md` is written to `.agent/runs/builder/03-plan/plan.md`.
+`~/.network_agent/runs/builder/<stage>/` (under `config.Dir()`), so a contract
+naming `../01-intent/brief.json` resolves to
+`~/.network_agent/runs/builder/01-intent/brief.json`, and an Outputs row naming
+`plan.md` is written to `~/.network_agent/runs/builder/03-plan/plan.md`.
 
 One Run tree per agent, one active run at a time. A new request reuses
 the same folders, so check `status` first if the previous run still
@@ -130,13 +133,20 @@ The Source column of a stage Inputs table declares which layer the row belongs
 to. The walker reads that column to decide what becomes system prompt and what
 becomes the turn.
 
+Every file path in a stage Inputs table resolves relative to that stage's
+folder, choosing the tree by layer: Layer 3 resolves under
+`<agent-root>/stages/<stage>/` (contained within `resources/agents/`), and
+Layer 4 resolves under `~/.network_agent/runs/builder/<stage>/` (contained
+within the Run tree).
+
 | Source | Layer | Resolves against | Goes into |
 |--------|-------|------------------|-----------|
-| `Shared` | 3 | this folder | system prompt |
-| `Tech pack` | 3 | `../skills/frr-file-builder/references/`, with `{{TECH}}` bound | system prompt |
-| `Reference` | 3 | the stage folder in this tree | system prompt |
-| `Previous stage` | 4 | `.agent/runs/builder/` | the turn |
-| `Retry only` | 4 | `.agent/runs/builder/`, only on a retry pass | the turn |
+| `Shared` | 3 | `<agent-root>/stages/<stage>/` | system prompt |
+| `Tech pack` | 3 | `<agent-root>/stages/<stage>/`, with `{{TECH}}` bound | system prompt |
+| `Reference` | 3 | `<agent-root>/stages/<stage>/` | system prompt |
+| `Previous stage` | 4 | `~/.network_agent/runs/builder/<stage>/` | the turn |
+| `Retry only` | 4 | `~/.network_agent/runs/builder/<stage>/`, only on a retry pass | the turn |
+| `Resume only` | 4 | `~/.network_agent/runs/builder/<stage>/`, only on checkpoint resume | the turn |
 | `User` | 4 | the current message | the turn |
 
 Layer 3 is stable across runs and belongs in the system prompt, where it reads
@@ -154,16 +164,17 @@ as prose fails before any model call instead of silently dropping an input.
 | `Full file` | a file | the whole file |
 | `Full text` | not a file | the live user turn |
 | `All files` | a directory | every file in it |
-| `Titles only` | a directory | the first heading of each file, as a list |
-| `Named in <path>` | a directory | the one file named by an artifact of an earlier stage |
-| `"A" and "B"` | markdown | the named headings, in double quotes |
-| `field` | JSON | the named field, in backticks |
+| `Titles only` | a directory | `- <filename>: <first heading>` for each markdown file, sorted by name |
+| `Named in <path>` | a directory | the one file named on line 1 of an artifact in the Run tree (`<path>` may be wrapped in backticks) |
+| `"A"` / `"A" and "B"` | markdown | one or more named headings, in double quotes |
+| `` `field` `` / `` `field[]` `` | JSON | the named field in backticks, serialized as `{"<field>": <value>}` |
 | `Read by the script` | anything | a script stage reads it, nothing is assembled |
 
-Double quotes mean a markdown heading, backticks mean a JSON field. Nothing
+Double quotes mean markdown headings, backticks mean a JSON field. Nothing
 else parses.
 
-A `Named in` scope resolves inside the directory on its own row. A value that
-escapes that directory, or names a file that is not there, stops the run and
-lists the valid names. A missing artifact counts as no selection, and the run
-continues without that input.
+A `Named in` scope resolves `<path>` relative to `~/.network_agent/runs/builder/<stage>/`
+and looks up the basename on line 1 inside the directory on its own row. A
+value that escapes that directory, or names a file that is not there, stops
+the run and lists the valid names. A missing artifact, an empty file, or
+`none` counts as no selection, and the run continues without that input.

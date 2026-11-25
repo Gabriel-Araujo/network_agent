@@ -260,3 +260,13 @@ func (a *App) ServiceStartup(ctx context.Context, _ application.ServiceOptions) 
 func (a *App) emitStatus(label string) {
 	a.emit("agent:status", map[string]string{"label": label})
 }
+
+func (a *App) emitThinking(convID string, ev turn.ThinkingEvent) {
+	a.emit("agent:thinking", map[string]any{
+		"conversationId": convID,
+		"sessionId":      ev.SessionID,
+		"label":          ev.Label,
+		"delta":          ev.Delta,
+		"done":           ev.Done,
+	})
+}

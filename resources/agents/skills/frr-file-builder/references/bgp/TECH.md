@@ -53,12 +53,14 @@ Each of these blocks the build while missing.
 
 ### Ask When the Request Implies It
 
+Ask an item below ONLY if the request explicitly mentions that feature and omits a required value. Otherwise apply the standard default (default VRF, directly connected physical interface for eBGP peer IPs, single upstream, standard inbound policy per doctrine) in `assumptions` and do NOT ask.
+
 | Missing | Question |
 |---------|----------|
-| iBGP role | Is this router a route reflector, a client, or full mesh? |
-| Multihoming | Is there more than one upstream? Which is primary? |
-| VRF | Does the session live in a VRF? Which one? |
-| Interface | Is the session over a physical interface, a loopback, or unnumbered? |
+| iBGP role | Is this router a route reflector, a client, or full mesh? (Only when iBGP is requested) |
+| Multihoming | Is there more than one upstream? Which is primary? (Only when multiple upstreams are mentioned) |
+| VRF | Which VRF does the session live in? (Only when the request mentions a VRF without naming it) |
+| Interface | Is the session over a loopback, multihop, or unnumbered interface? (Only when the request mentions loopback/multihop/unnumbered) |
 
 ### Warn, Never Ask
 

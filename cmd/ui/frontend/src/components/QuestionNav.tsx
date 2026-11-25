@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { memo, useState } from 'react'
 import { style } from '@react-spectrum/s2/style' with { type: 'macro' }
 import { Message } from '../types'
 
@@ -106,7 +106,7 @@ const text = style({
   whiteSpace: 'nowrap',
 })
 
-export default function QuestionNav({ userMessages, onNavigate }: QuestionNavProps) {
+const QuestionNav = memo(function QuestionNav({ userMessages, onNavigate }: QuestionNavProps) {
   const [open, setOpen] = useState(false)
   // Índice da pergunta em destaque (bolinha e linha), ou -1.
   const [active, setActive] = useState(-1)
@@ -160,4 +160,6 @@ export default function QuestionNav({ userMessages, onNavigate }: QuestionNavPro
       </div>
     </div>
   )
-}
+})
+
+export default QuestionNav

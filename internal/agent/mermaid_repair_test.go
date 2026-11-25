@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Gabriel-Araujo/network_agent/internal/config"
 	"github.com/Gabriel-Araujo/network_agent/internal/tools"
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
@@ -32,6 +33,7 @@ func chatCallsOneTool(name, arguments string) string {
 }
 
 func TestRepairMermaidSuccess(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
 	client, requests := scriptedProvider(t, repairResponse(t, `{"replacements":[{"index":2,"source":"graph LR\n B-->C"},{"index":0,"source":"graph TD\n A-->B"}]}`, `,"usage":{"prompt_tokens":0,"completion_tokens":7}`))
 	a := &Agent{Client: *client, ModelName: "modelo", availableTools: tools.Tools, systemPrompt: "PROMPT DO CHAT"}
 	failures := []MermaidFailure{{Index: 0, Source: "graph TD\n A-->", Error: "erro 0"}, {Index: 2, Source: "graph LR\n B-->", Error: "erro 2"}}
@@ -74,6 +76,7 @@ func TestRepairMermaidSuccess(t *testing.T) {
 }
 
 func TestRepairMermaidRejectsInvalidResponses(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
 	const usage = `,"usage":{"prompt_tokens":11,"completion_tokens":3,"total_tokens":14}`
 	tests := []struct{ name, text string }{
 		{"json inválido", `não é JSON`},
@@ -120,6 +123,7 @@ func TestRepairMermaidRejectsInvalidResponses(t *testing.T) {
 // payload is parsed as strictly as before, and prose before or after it still
 // fails (the cases above).
 func TestRepairMermaidAcceptsAnEnvelopeDrift(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
 	const inner = `{"replacements":[{"index":0,"source":"graph TD\n A-->B"}]}`
 	tests := []struct{ name, text string }{
 		{"cerca json", "```json\n" + inner + "\n```"},
@@ -147,6 +151,7 @@ func TestRepairMermaidAcceptsAnEnvelopeDrift(t *testing.T) {
 }
 
 func TestRepairMermaidRejectsToolCallWithoutExecuting(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
 	workspace := t.TempDir()
 	client, requests := scriptedProvider(t, chatCallsOneTool("WriteFile", `{"filePath":"invasao.txt","content":"invadido"}`))
 	a := &Agent{Client: *client, ModelName: "modelo", availableTools: tools.Tools, workspace: workspace}
@@ -163,6 +168,7 @@ func TestRepairMermaidRejectsToolCallWithoutExecuting(t *testing.T) {
 }
 
 func TestRepairMermaidRejectsUnexpectedOutput(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
 	const usage = `,"usage":{"completion_tokens":0}`
 	tests := []struct{ name, output string }{
 		{"tool com texto", `"message":{"role":"assistant","content":"texto","tool_calls":[{"id":"call_1","type":"function","function":{"name":"web_search","arguments":"{}"}}]},"finish_reason":"tool_calls"`},
@@ -189,6 +195,7 @@ func TestRepairMermaidRejectsUnexpectedOutput(t *testing.T) {
 }
 
 func TestRepairMermaidInvalidInputAndProviderError(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
 	requests := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++

@@ -28,6 +28,7 @@ import (
 	agentapi "github.com/Gabriel-Araujo/network_agent/internal/agent"
 	"github.com/Gabriel-Araujo/network_agent/internal/agent/rag"
 	"github.com/Gabriel-Araujo/network_agent/internal/agent/rag/env"
+	"github.com/Gabriel-Araujo/network_agent/internal/agents"
 	"github.com/Gabriel-Araujo/network_agent/internal/history"
 	"github.com/Gabriel-Araujo/network_agent/internal/logger"
 	"github.com/Gabriel-Araujo/network_agent/internal/skills"
@@ -65,6 +66,12 @@ type Outcome struct {
 	// it (it owns the meter and the window probe); a provider that reports
 	// nothing leaves the zero value.
 	Usage responses.ResponseUsage
+
+	// ContextPeak records the maximum InputTokens observed in a single LLM call
+	// during the turn (populated by multi-stage runs such as the Builder
+	// Pipeline so the UI context meter reflects peak window usage instead of the
+	// sum across stages). Zero means fall back to Usage.InputTokens.
+	ContextPeak int64
 
 	// Subagent names the Subagente that answered, and it is an invariant of
 	// a turn that answered: whenever Run returns err == nil this is one of
@@ -109,6 +116,12 @@ type Outcome struct {
 	// and a drawing turn with nothing here is an order that did not land
 	// (.agent/ui/issues/32-o-generico-desenha-sem-a-skill.md).
 	SkillsActivated []string
+
+	// Thinking records each reasoning session emitted by the model while
+	// answering this turn (single-turn Subagente rounds, Mermaid re-ask, or
+	// Builder Pipeline LLM stages), in chronological order and never merged.
+	// Saved in history for user visibility, never re-sent to the model.
+	Thinking []history.ThinkingSession
 }
 
 // Run composes and runs one turn for the given transcript and input, and
@@ -121,10 +134,21 @@ type Outcome struct {
 // which stopped the turn from existing, and the default Subagente's
 // configuration failing to load, which leaves nobody to answer it. The State is
 // valid either way.
-func Run(ctx context.Context, agent *agentapi.Agent, transcript []history.Message, input string, state State) (Outcome, State, error) {
+func Run(ctx context.Context, agent *agentapi.Agent, transcript []history.Message, input string, state State, opts ...Option) (Outcome, State, error) {
 	if agent == nil {
 		return Outcome{}, state, errors.New("turn: nil agent")
 	}
+	var cfg runOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	if out, next, handled, err := interceptBuilderTurn(ctx, agent, transcript, input, state, cfg); handled {
+		return out, next, err
+	}
+
 	var out Outcome
 
 	// The turn asks two disjoint questions, and asks them concurrently
@@ -164,6 +188,15 @@ func Run(ctx context.Context, agent *agentapi.Agent, transcript []history.Messag
 		out.Filters = rag.FiltersFrom(classification)
 	}
 
+	if routed, _ := routedName(routing, routingErr, out.Filters); routed == builderSubagentName {
+		bOut, bState, fallbackSingleTurn, bErr := runBuilderPipeline(ctx, agent, transcript, input, state, out, cfg)
+		if !fallbackSingleTurn {
+			return bOut, bState, bErr
+		}
+		out = bOut
+		state = bState
+	}
+
 	turnAgent, subagent, warning, err := agentForTurn(agent, routing, routingErr, out.Filters)
 	if err != nil {
 		return out, state, err
@@ -173,6 +206,20 @@ func Run(ctx context.Context, agent *agentapi.Agent, transcript []history.Messag
 	}
 	out.Subagent = subagent
 
+	return completeSingleTurn(ctx, agent, turnAgent, classification, transcript, input, state, out, cfg.thinkingFunc)
+}
+
+func completeSingleTurn(
+	ctx context.Context,
+	agent *agentapi.Agent,
+	turnAgent *agentapi.Agent,
+	classification map[string]string,
+	transcript []history.Message,
+	input string,
+	state State,
+	out Outcome,
+	thinkingFn agentapi.ThinkingFunc,
+) (Outcome, State, error) {
 	// Skip rule: the retrieval only runs when the RAG classification differs
 	// from the previous turn; skipped, the context is the last real
 	// retrieval's ("" = there never was one, so no block at all).
@@ -205,18 +252,24 @@ func Run(ctx context.Context, agent *agentapi.Agent, transcript []history.Messag
 	// needs both facts to deliver the pack of the turn's protocol and say how
 	// far the retrieval reached (.agent/frr-file-builder/issues/06-decidir-como-o-pack-chega-ao-modelo.md).
 	turnAgent = turnAgent.WithSkillTurn(skills.Turn{Protocol: out.Filters.Protocol, Retrieved: recovered != ""})
+	if thinkingFn != nil {
+		turnAgent = turnAgent.WithThinkingFunc(thinkingFn)
+	}
 
-	// As falhas de tool do Chat são drenadas antes do erro, não depois: a
-	// lista é o que aconteceu no turno, e uma tool pode ter falhado no
-	// caminho de um turno que o provedor derrubou depois (ticket 18, §4).
-	resp, reports, activated, err := turnAgent.Chat(ctx, transcript, out.Prompt)
-	warnReports(&out, reports)
-	out.SkillsActivated = append(out.SkillsActivated, activated...)
+	// As falhas de tool e as sessões de Thinking do Chat são drenadas antes do
+	// erro, não depois: uma tool ou sessão de raciocínio pode ter acontecido
+	// antes de o provedor derrubar o turno (ticket 18, §4).
+	chatRes, err := turnAgent.ChatTurn(ctx, transcript, out.Prompt)
+	warnReports(&out, chatRes.Reports)
+	out.SkillsActivated = append(out.SkillsActivated, chatRes.SkillsActivated...)
+	out.Thinking = append(out.Thinking, chatRes.Thinking...)
 	if err != nil {
 		return out, state, err
 	}
-	out.Text = resp.OutputText()
-	out.Usage = resp.Usage
+	out.Text = chatRes.Text
+	if chatRes.Response != nil {
+		out.Usage = chatRes.Response.Usage
+	}
 
 	recheckMermaid(ctx, turnAgent, transcript, &out)
 
@@ -276,9 +329,10 @@ func recheckMermaid(ctx context.Context, turnAgent *agentapi.Agent, transcript [
 	// As falhas do re-ask entram no mesmo campo da chamada final, e o dedup
 	// é o que impede a mesma recusa de aparecer duas vezes quando o modelo
 	// repete a tool na segunda tentativa.
-	resp, reports, activated, err := turnAgent.Chat(ctx, retryTranscript, mermaidNotice(first))
-	warnReports(out, reports)
-	out.SkillsActivated = append(out.SkillsActivated, activated...)
+	chatRes, err := turnAgent.ChatTurn(ctx, retryTranscript, mermaidNotice(first))
+	warnReports(out, chatRes.Reports)
+	out.SkillsActivated = append(out.SkillsActivated, chatRes.SkillsActivated...)
+	out.Thinking = append(out.Thinking, chatRes.Thinking...)
 	if err != nil {
 		out.Warnings = append(out.Warnings, fmt.Sprintf("diagram block faulted (%s, line %d) and the re-ask failed — shipping the first reply: %v", first[0].Violation, first[0].Line, err))
 		return
@@ -286,25 +340,23 @@ func recheckMermaid(ctx context.Context, turnAgent *agentapi.Agent, transcript [
 
 	// The turn consumed both calls, so Usage is their sum: a meter that
 	// under-reports is the one that lets the window overflow.
-	out.Usage = sumUsage(out.Usage, resp.Usage)
+	if chatRes.Response != nil {
+		out.Usage = sumUsage(out.Usage, chatRes.Response.Usage)
+	}
 
-	retried := scanMermaid(resp.OutputText())
+	retried := scanMermaid(chatRes.Text)
 	if !shippable(retried) {
 		out.Warnings = append(out.Warnings, fmt.Sprintf("diagram block faulted (%s, line %d) in two attempts — shipping the first reply", first[0].Violation, first[0].Line))
 		return
 	}
-	out.Text = resp.OutputText()
+	out.Text = chatRes.Text
 	out.MermaidBlocks = retried
 }
 
-// sumUsage adds two providers' usage reports. Only the totals are summed: the
-// front projects those, and the nested breakdowns have no meaning added across
-// two calls.
+// sumUsage adds two providers' usage reports preserving the JSON.*.Valid flags
+// so the UI's projectUsage never loses track of reported usage.
 func sumUsage(a, b responses.ResponseUsage) responses.ResponseUsage {
-	a.InputTokens += b.InputTokens
-	a.OutputTokens += b.OutputTokens
-	a.TotalTokens += b.TotalTokens
-	return a
+	return agents.SumUsage(a, b)
 }
 
 // agentForTurn mounts the Subagente that answers the turn and reports its name,

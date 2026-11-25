@@ -1,3 +1,4 @@
+import { memo } from 'react'
 import { Button } from 'react-aria-components'
 import { iconStyle, style } from '@react-spectrum/s2/style' with { type: 'macro' }
 import Draw from '@react-spectrum/s2/icons/Draw'
@@ -89,7 +90,7 @@ interface HomeProps {
   onSuggestion: (text: string) => void
 }
 
-export default function Home({ onSuggestion }: HomeProps) {
+const Home = memo(function Home({ onSuggestion }: HomeProps) {
   return (
     <section className={home} aria-label="Início">
       <h1 className={title}>O que vamos fazer hoje?</h1>
@@ -112,4 +113,7 @@ export default function Home({ onSuggestion }: HomeProps) {
       </div>
     </section>
   )
-}
+})
+
+export default Home
+

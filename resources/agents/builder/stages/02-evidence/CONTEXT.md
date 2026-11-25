@@ -22,13 +22,13 @@ Implementation: `internal/skills/rag-retriever`.
 1. Derive search queries from the objective, the sessions, and the daemons
    named in the briefing.
 2. Run hybrid search against the vector index.
-3. Write each passage with its source document, section, and FRR version.
+3. Write each passage with its source document, section, FRR version, and text.
 
 ## Outputs
 
 | Artifact | Location | Format |
 |----------|----------|--------|
-| Evidence | `evidence.json` | `chunks[]`, each with `source`, `section`, `frr_version` |
+| Evidence | `evidence.json` | `chunks[]` with `source`, `section`, `frr_version`, `text`, plus `degraded` bool and `reason` |
 
 ## Degradation
 

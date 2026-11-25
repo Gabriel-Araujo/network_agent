@@ -1,4 +1,4 @@
-import { type MouseEvent, type PointerEvent, useCallback, useEffect, useLayoutEffect, useRef } from 'react'
+import { memo, type MouseEvent, type PointerEvent, useCallback, useEffect, useLayoutEffect, useRef } from 'react'
 import { Tab, TabList } from 'react-aria-components'
 import { iconStyle, style } from '@react-spectrum/s2/style' with { type: 'macro' }
 import Home from '@react-spectrum/s2/icons/Home'
@@ -104,7 +104,7 @@ interface TabBarProps {
   onClose: (id: string) => void
 }
 
-export default function TabBar({ tabs, selected, onClose }: TabBarProps) {
+const TabBar = memo(function TabBar({ tabs, selected, onClose }: TabBarProps) {
   const barRef = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const indicatorRef = useRef<HTMLSpanElement>(null)
@@ -207,4 +207,7 @@ export default function TabBar({ tabs, selected, onClose }: TabBarProps) {
       <span ref={indicatorRef} className={indicator} aria-hidden="true" />
     </div>
   )
-}
+})
+
+export default TabBar
+

@@ -62,6 +62,15 @@ const (
 	StatusError     Status = "error"
 )
 
+// ThinkingSession representa uma sessão individual de raciocínio ("thinking")
+// emitida pelo modelo durante o turno. Vai para o disco para exibição na UI,
+// mas nunca é reenviada ao provedor nos turnos seguintes.
+type ThinkingSession struct {
+	ID      string `json:"id"`
+	Label   string `json:"label,omitempty"`
+	Content string `json:"content"`
+}
+
 // ToolCall é uma chamada de ferramenta que acompanha a mensagem do agente.
 type ToolCall struct {
 	ID     string `json:"id"`
@@ -94,18 +103,19 @@ type TokenUsage struct {
 }
 
 // Message é uma mensagem da conversa. Vai para o disco inteira — inclusive
-// usage, toolCalls e error: nada do que a UI mostra é derivado na leitura.
+// usage, toolCalls, thinking e error: nada do que a UI mostra é derivado na leitura.
 type Message struct {
-	ID        string      `json:"id"`
-	Role      Role        `json:"role"`
-	Content   string      `json:"content"`
-	Time      string      `json:"time,omitempty"`
-	Status    Status      `json:"status"`
-	ElapsedMs int         `json:"elapsedMs,omitempty"`
-	Tokens    int         `json:"tokens,omitempty"`
-	Usage     *TokenUsage `json:"usage,omitempty"`
-	ToolCalls []ToolCall  `json:"toolCalls,omitempty"`
-	Error     *AgentError `json:"error,omitempty"`
+	ID        string            `json:"id"`
+	Role      Role              `json:"role"`
+	Content   string            `json:"content"`
+	Time      string            `json:"time,omitempty"`
+	Status    Status            `json:"status"`
+	ElapsedMs int               `json:"elapsedMs,omitempty"`
+	Tokens    int               `json:"tokens,omitempty"`
+	Usage     *TokenUsage       `json:"usage,omitempty"`
+	ToolCalls []ToolCall        `json:"toolCalls,omitempty"`
+	Thinking  []ThinkingSession `json:"thinking,omitempty"`
+	Error     *AgentError       `json:"error,omitempty"`
 
 	// Subagent é quem respondeu o turno, e é um dos quatro em toda resposta
 	// gravada daqui para frente: o ponto de entrada não responde turno

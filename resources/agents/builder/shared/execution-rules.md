@@ -5,9 +5,20 @@ This is the canonical home for these rules; no stage restates them.
 
 ## What This Agent Produces
 
-An integrated `frr.conf`, always the single authoritative configuration. Plus
-`daemons` and `vtysh.conf`, only when daemon enablement changes. Never
-per-daemon files such as `bgpd.conf`.
+Outputs are split strictly by stage:
+
+- **Stage `04-render`** produces ONLY FRR configuration files:
+  - Single managed FRR device: an integrated `frr.conf` at root, plus `daemons` and
+    `vtysh.conf` only when daemon enablement changes.
+  - Multi-device topology (2+ managed FRR routers): one integrated `<slug>/frr.conf`
+    per managed FRR device (lowercase `[a-z0-9-]` slug), plus `<slug>/daemons` and
+    `<slug>/vtysh.conf` only on devices where daemon enablement changes. Never combine
+    multiple routers into one `frr.conf` and never emit per-daemon files such as
+    `bgpd.conf` or `ospfd.conf`.
+  - Stage `04-render` NEVER emits `README.md`, `plan.md`, or `review.md`.
+- **Stage `06-review`** produces ONLY `review.md` (delivered in the conversation, never
+  written to the Workspace) and `README.md` at delivery root (explaining the generated
+  configuration files and how to install, validate, apply, verify, and roll back them).
 
 ## Execution Boundary
 
@@ -45,18 +56,24 @@ flag every version gated feature avoided because of it.
 ## Never Invent State
 
 If a fact is not in the files or in the conversation, it is an assumption.
-An assumption about an identity value (ASN, prefix, peer address, keychain
-name) is not allowed at all: it becomes a question. See the "Required Facts"
-section of the tech pack `TECH.md`.
+An assumption about an identity value (ASN, prefix, peer address, router-id,
+interface, area, NET) is not allowed: it becomes a question. The "Required
+Facts" section of the tech pack `TECH.md` is authoritative for what must be
+asked, warned, or assumed.
 
 ## Output Register
 
-Technical, terse, structured. Artifact first, rationale after. All config in
-fenced blocks. Any line carrying a number gets a `!` comment stating its
-effect. Quantify: timers in ms, prefix counts, session counts. No marketing
+Technical, terse, structured. Artifact first, rationale after. In Markdown or
+chat delivery, put config in fenced blocks; inside raw config artifacts
+(`frr.conf`, `daemons`, `vtysh.conf`), emit plain file content without fences.
+Any line carrying a timer, limit, or threshold gets a `!` comment on its own
+line right above the command stating its effect (never an inline `!` after a
+command). Quantify: timers in ms, prefix counts, session counts. No marketing
 language, no filler.
 
 Emit `ASSUMPTIONS:` and `RISKS:` blocks whenever they are non-empty.
 
-Answer in the language the user wrote in. Config, comments, and file contents
-stay in English regardless.
+Answer in the language the user wrote in, including human-facing stage
+artifacts (`questions.md`, prose of `plan.md` under its English headings,
+`review.md`, and `README.md`). Config artifacts (`frr.conf`, `daemons`,
+`vtysh.conf`) and their `!` comments stay in English regardless.

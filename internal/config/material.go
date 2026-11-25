@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	resources "github.com/Gabriel-Araujo/network_agent"
 )
@@ -25,34 +26,41 @@ func Dir() string {
 // espelho do retrieval e o do briefing —, e um teste que não possa trocar o
 // home escreveria no ~/.network_agent da máquina que roda o teste.
 func SetDir(dir string) (restore func()) {
+	materialMu.Lock()
 	saved := fileLocation
 	fileLocation = filepath.Join(dir, configFileName)
-	materialRoot = sync.OnceValues(seedMaterial)
+	seededDir = ""
+	materialMu.Unlock()
 	return func() {
+		materialMu.Lock()
 		fileLocation = saved
-		materialRoot = sync.OnceValues(seedMaterial)
+		seededDir = ""
+		materialMu.Unlock()
 	}
 }
 
-// materialRoot projeta o espelho na primeira chamada e devolve a raiz dele.
-// sync.OnceValues e não sync.Once: o erro da semeadura é memoizado junto da
-// raiz, então a segunda leitura de material recebe a mesma resposta sem
-// reprojetar — e sem engolir a falha.
-var materialRoot = sync.OnceValues(seedMaterial)
+// materialMu serializa a reconciliação do espelho e o reset de SetDir dentro
+// do processo. seededDir guarda o último Dir() projetado só para distinguir o
+// log da primeira projeção de uma reconciliação por desvio externo.
+var (
+	materialMu sync.Mutex
+	seededDir  string
+)
 
-// MaterialRoot semeia o espelho na primeira chamada e devolve a raiz contra a
-// qual um caminho "resources/..." resolve — o mesmo diretório que Dir(),
-// porque a projeção preserva o caminho embutido (ADR 0004).
+// MaterialRoot reconcilia o espelho com o material embutido neste binário e
+// devolve a raiz contra a qual um caminho "resources/..." resolve — o mesmo
+// diretório que Dir(), porque a projeção preserva o caminho embutido (ADR 0004).
 //
 // Existe para quem precisa da raiz em vez de um arquivo: a regra de prefixo
 // das file tools escolhe entre esta raiz e o Workspace e depois deixa o
 // SafePath juntar o relativo, então ela pede a raiz, não o join.
 func MaterialRoot() (string, error) {
-	return materialRoot()
+	return syncMaterial()
 }
 
 // MaterialFile devolve o caminho absoluto de um arquivo de material do agente
-// dentro do espelho, semeando-o na primeira chamada.
+// dentro do espelho, reconciliando-o antes contra o material embutido no
+// binário.
 //
 // O relativo é o mesmo que a árvore de fonte usa — MaterialFile("resources/agents")
 // —, porque o espelho preserva o caminho embutido (ADR 0004): é o que mantém o
@@ -63,29 +71,29 @@ func MaterialRoot() (string, error) {
 // binário, não a árvore de fonte, logo nada aqui depende de o repo existir na
 // máquina que roda o app.
 func MaterialFile(rel string) (string, error) {
-	root, err := materialRoot()
+	root, err := syncMaterial()
 	if err != nil {
 		return "", err
 	}
 	return filepath.Join(root, filepath.FromSlash(rel)), nil
 }
 
-// seedMaterial escreve o material embutido no binário em Dir(), preservando o
-// caminho: resources/agents/x no embed.FS vira <Dir()>/resources/agents/x no
-// disco.
+// syncMaterial garante que todo arquivo embutido em resources.Material exista
+// em Dir() com os mesmos bytes: resources/agents/x no embed.FS vira
+// <Dir()>/resources/agents/x no disco.
 //
-// É projeção, não cópia-se-faltar: cada arquivo é sobrescrito quando o
-// conteúdo embutido difere do que está no disco, e por isso uma edição do
-// usuário no espelho não sobrevive à próxima abertura. Material de agente se
-// customiza no repo. A comparação existe só para não reescrever 82 arquivos a
-// cada processo que lê material.
-//
-// ponytail: a escrita não é atômica — dois processos semeando ao mesmo tempo
-// podem deixar um arquivo lido pela metade por um terceiro. Os dois escrevem
-// os mesmos bytes e a janela é de microssegundos; se isso aparecer num
-// transcript, o conserto é o tmp+rename do internal/history/filestore.go.
-func seedMaterial() (string, error) {
+// É projeção contínua, não cópia-uma-vez-por-processo: cada leitura de
+// material compara o disco com o embutido e reescreve o que divergiu. Se outro
+// processo (por exemplo, um binário ou teste de outra branch/worktree) ou uma
+// edição externa sobrescrever o espelho com o app aberto, a próxima leitura
+// restaura o conteúdo deste binário em vez de carregar arquivos de outra versão.
+// Quando nada divergiu, nenhum arquivo é reescrito.
+func syncMaterial() (string, error) {
+	materialMu.Lock()
+	defer materialMu.Unlock()
+
 	root := Dir()
+	updated := 0
 
 	err := fs.WalkDir(resources.Material, ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -99,15 +107,63 @@ func seedMaterial() (string, error) {
 		if onDisk, rErr := os.ReadFile(dst); rErr == nil && bytes.Equal(onDisk, embedded) {
 			return nil
 		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		if err := writeMaterialAtomic(dst, embedded); err != nil {
 			return err
 		}
-		return os.WriteFile(dst, embedded, 0o600)
+		updated++
+		return nil
 	})
 	if err != nil {
 		return "", fmt.Errorf("config: falha ao projetar o material do agente em %s: %w", root, err)
 	}
 
-	log.Debugf("material do agente projetado em %s\n", root)
+	if seededDir != root {
+		seededDir = root
+		log.Debugf("material do agente projetado em %s\n", root)
+	} else if updated > 0 {
+		log.Warnf("material do agente reconciliado em %s (%d arquivo(s) restaurado(s))\n", root, updated)
+	}
 	return root, nil
+}
+
+// writeMaterialAtomic grava data em dst via arquivo temporário único no mesmo
+// diretório + rename, evitando leituras parciais entre processos concorrentes.
+// As tentativas curtas no rename cobrem janelas de handle aberto no Windows.
+func writeMaterialAtomic(dst string, data []byte) error {
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".material-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		return err
+	}
+	var renameErr error
+	for attempt := range 5 {
+		if attempt > 0 {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if renameErr = os.Rename(tmpName, dst); renameErr == nil {
+			cleanup = false
+			return nil
+		}
+	}
+	return renameErr
 }

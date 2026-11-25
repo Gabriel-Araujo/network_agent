@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Gabriel-Araujo/network_agent/internal/agents"
 	"github.com/Gabriel-Araujo/network_agent/internal/config"
 	"github.com/Gabriel-Araujo/network_agent/internal/history"
 	"github.com/Gabriel-Araujo/network_agent/internal/logger"
@@ -118,7 +119,13 @@ func TestDriveAoVivoRoteamento(t *testing.T) {
 		// no log do primeiro e ausente no do segundo.
 		{"teacher-1", "O que é um route reflector no BGP e por que ele existe?"},
 		{"teacher-2", "Explique por que o route reflector dispensa o full mesh de iBGP."},
+		// O Builder agora percorre o Pipeline ICM e pausa no Checkpoint
+		// (01-intent ou 03-plan); verificamos `status` e encerramos com
+		// `cancelar` antes de prosseguir para Modifier e Illustrator na mesma
+		// Conversa.
 		{"builder", "Crie um arquivo de configuração FRR novo para um roteador com BGP no AS 65001 e o vizinho 10.0.0.2 no AS 65002."},
+		{"builder-status", "status"},
+		{"builder-cancel", "cancelar"},
 		{"modifier", "Altere o arquivo frr.conf que já existe para acrescentar o vizinho 10.0.0.3 no AS 65003."},
 		{"illustrator", "Desenhe um diagrama da topologia de dois roteadores iBGP ligados a um route reflector."},
 	}
@@ -399,6 +406,41 @@ func TestDriveDaConexaoComOModeloDescarregado(t *testing.T) {
 // MESMO campo (types.Config.Workspace) com um t.TempDir() no lugar do clique.
 // A persistência do campo é medida no internal/config; o pixel do diálogo fica
 // para a conferência de app rodando.
+// concluiRunBuilderAoVivo envia o pedido ao Builder, atravessa eventuais
+// Checkpoints (01-intent se houver perguntas e 03-plan para aprovação humana)
+// e devolve a mensagem final após 06-review e projeção no Workspace.
+func concluiRunBuilderAoVivo(t *testing.T, a *App, convID, rotulo, prompt, respostas string) history.Message {
+	t.Helper()
+
+	runStore, err := agents.OpenRunStore("builder")
+	if err != nil {
+		t.Fatalf("[%s] OpenRunStore: %v", rotulo, err)
+	}
+
+	if msg := turnoDoDrive(t, a, convID, rotulo, prompt); msg.Subagent != "builder" {
+		t.Logf("[%s] subagente inesperado %q (esperava builder)", rotulo, msg.Subagent)
+	}
+
+	st, err := runStore.LoadState()
+	if err != nil {
+		t.Fatalf("[%s] esperando Run pausada em Checkpoint: %v", rotulo, err)
+	}
+	if st.Status == agents.RunStatusAwaitingAnswers {
+		t.Logf("[%s] pausou no Checkpoint 01-intent; enviando respostas", rotulo)
+		turnoDoDrive(t, a, convID, rotulo+"-respostas", respostas)
+		st, err = runStore.LoadState()
+		if err != nil {
+			t.Fatalf("[%s] lendo Run após respostas: %v", rotulo, err)
+		}
+	}
+	if st.Status != agents.RunStatusAwaitingApproval {
+		t.Fatalf("[%s] esperava Checkpoint 03-plan (awaiting_approval), obteve status=%q checkpoint=%q",
+			rotulo, st.Status, st.Checkpoint)
+	}
+	t.Logf("[%s] pausou no Checkpoint 03-plan; aprovando plano", rotulo)
+	return turnoDoDrive(t, a, convID, rotulo+"-aprovar", "aprovar")
+}
+
 func TestDriveAoVivoWorkspace(t *testing.T) {
 	a := appAoVivo(t)
 
@@ -420,29 +462,29 @@ func TestDriveAoVivoWorkspace(t *testing.T) {
 		t.Fatalf("CreateConversation: %v", err)
 	}
 
-	// O pedido traz todos os fatos que o builder exige: medido, com um prompt
-	// sem o router-id e sem o prefixo ele pergunta em vez de gravar — e o que
-	// este drive precisa é da escrita, não da conversa.
-	turnoDoDrive(t, a, conv.ID, "builder", "Crie um arquivo de configuração FRR novo, "+
-		"chamado frr.conf, para um roteador com BGP no AS 65001, router-id 10.0.0.1, "+
-		"anunciando o prefixo 192.168.10.0/24, com o vizinho 10.0.0.2 no AS 65002. "+
-		"Grave o arquivo.")
+	const pedidoBGP = "Crie um arquivo de configuração FRR novo, chamado frr.conf, " +
+		"para um roteador r1 com BGP no AS 65001, router-id 10.0.0.1, " +
+		"anunciando o prefixo 192.168.10.0/24 via eBGP para o vizinho 10.0.0.2 no AS 65002 " +
+		"com política de entrada/saída padrão e sem autenticação MD5/TCP-AO."
+	const respostasExtras = "Hostname r1, tabela default (sem VRF), sessão eBGP direta de 1 salto sobre interface física, sem autenticação (aceito regressão de segurança com aviso), aceitando apenas a rota default 0.0.0.0/0 de 10.0.0.2 e anunciando apenas 192.168.10.0/24, sem BFD e sem RPKI."
 
-	// A prova do §1: o que o modelo gravou está na pasta escolhida. Antes deste
-	// ticket a UI entregava "" ao Connect, e toda escrita era recusada.
+	// §1: o Builder atravessa o Checkpoint 03-plan e só grava no Workspace após aprovação.
+	concluiRunBuilderAoVivo(t, a, conv.ID, "builder", pedidoBGP, respostasExtras)
+
+	// A prova do §1: o que o Pipeline projetou está na pasta escolhida.
 	entradas, err := os.ReadDir(escolhida)
 	if err != nil {
 		t.Fatalf("ReadDir da pasta escolhida: %v", err)
 	}
 	if len(entradas) == 0 {
-		t.Fatal("a pasta escolhida está vazia: ou a escrita foi recusada, ou o modelo não chamou tool nenhuma")
+		t.Fatal("a pasta escolhida está vazia: a entrega do Builder no Workspace não gravou nenhum arquivo")
 	}
 	for _, e := range entradas {
 		info, _ := e.Info()
 		t.Logf("na pasta escolhida: %s (%d bytes)", e.Name(), info.Size())
 	}
 
-	// §2: a pasta que sumiu. A recusa é a cada chamada (não no startup), então
+	// §2: a pasta que sumiu. A recusa é a cada gravação (não no startup), então
 	// apagar a pasta no meio da sessão é exatamente o caso do drive que sai.
 	sumida := filepath.Join(t.TempDir(), "drive-que-saiu")
 	if err := os.MkdirAll(sumida, 0o700); err != nil {
@@ -457,7 +499,10 @@ func TestDriveAoVivoWorkspace(t *testing.T) {
 	t.Logf("Workspace apontando para um caminho removido: %s", sumida)
 
 	antes := len(a.GetLogLines())
-	turnoDoDrive(t, a, conv.ID, "builder-sem-pasta", "Grave agora esse mesmo frr.conf.")
+	msgSemPasta := concluiRunBuilderAoVivo(t, a, conv.ID, "builder-sem-pasta", pedidoBGP, respostasExtras)
+	if len(msgSemPasta.Warnings) == 0 {
+		t.Error("nenhum Aviso na mensagem após tentativa de entrega em Workspace removido")
+	}
 
 	// A recusa vai ao log da execução — o .log É o asset —, e as duas causas
 	// têm linha própria: confundi-las manda o usuário consertar a coisa errada.
@@ -473,7 +518,7 @@ func TestDriveAoVivoWorkspace(t *testing.T) {
 		}
 	}
 	if !gone {
-		t.Error("nenhuma recusa de 'o Workspace não existe mais' no log: o modelo não tentou gravar?")
+		t.Error("nenhuma recusa de 'o Workspace não existe mais' no log: a entrega no Workspace não passou por rootFor?")
 	}
 	if nenhuma {
 		t.Error("a recusa foi a de 'nenhum Workspace escolhido': a pasta estava escolhida, só não existe mais")

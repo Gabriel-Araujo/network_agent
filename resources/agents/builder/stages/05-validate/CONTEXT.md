@@ -19,17 +19,25 @@ Implementation: `internal/frr/validate`.
 
 ## Process
 
-1. Check syntax against the version of record.
-2. Find dangling references: prefix-lists, route-maps, community-lists, and
-   keychains that are cited and never defined.
-3. Check IP, ASN, and VRF consistency across blocks.
-4. Confirm no per-daemon file was emitted.
+1. Check syntax against the version of record (`validate.ModeDaemon`,
+   `Strict: false`) when the container runtime and FRR image are available.
+2. Run the deterministic static pass: per-daemon files, literal secrets or
+   placeholders, inline `!` comments, `frr version`, declaration order,
+   dangling references, IP/ASN/VRF consistency, and `daemons`/`vtysh.conf`
+   format when emitted.
+3. Combine and deduplicate findings, and write `report.json`.
 
 ## Outputs
 
 | Artifact | Location | Format |
 |----------|----------|--------|
-| Report | `report.json` | `pass` bool, `findings[]` with `severity`, `file`, `line`, `rule`, `message` |
+| Report | `report.json` | `pass` bool, `mode` (`daemon` or `static`), `degraded` bool, `reason`, `round_trip`, `findings[]` with `severity`, `file`, `line`, `rule`, `message` |
+
+## Degradation
+
+When the container runtime or FRR image is unavailable, run the static pass
+only and write `mode: "static"`, `degraded: true`, and `reason`. Never mask
+static errors and never attempt `ModeGrammar` without a container runtime.
 
 ## Loop
 

@@ -4,13 +4,21 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/Gabriel-Araujo/network_agent/pkg/util"
+	"github.com/google/uuid"
+)
+
+const (
+	writeRenameAttempts = 5
+	writeRenameDelay    = 20 * time.Millisecond
 )
 
 // WriteFile grava content em filePath, resolvido contra workingDirectory,
-// criando o diretório que falte. Devolve o que o modelo lê e a falha tipada
-// (ver ReadFile).
+// criando o diretório que falte. A escrita é atômica (arquivo temporário no
+// mesmo diretório + rename com retry seguro para Windows/NTFS). Devolve o que
+// o modelo lê e a falha tipada (ver ReadFile).
 func WriteFile(workingDirectory string, filePath string, content string) (string, error) {
 	path, err := util.SafePath(workingDirectory, filePath)
 
@@ -33,8 +41,7 @@ func WriteFile(workingDirectory string, filePath string, content string) (string
 		return "Error: failed to create directory", fmt.Errorf("criando o diretório %s: %w", dir, err)
 	}
 
-	err = os.WriteFile(path, []byte(content), 0644)
-	if err != nil {
+	if err := writeFileAtomic(path, []byte(content)); err != nil {
 		log.Error("falha ao escrever arquivo", "path", path, "err", err)
 		return "Error: failed to write File content", fmt.Errorf("gravando o arquivo: %w", err)
 	}
@@ -43,4 +50,23 @@ func WriteFile(workingDirectory string, filePath string, content string) (string
 		return WRITE_REPLACED_NOTICE + filepath.ToSlash(path) + "\n" + content, nil
 	}
 	return WRITE_CREATED_NOTICE + filepath.ToSlash(path) + "\n" + content, nil
+}
+
+func writeFileAtomic(path string, data []byte) error {
+	tmp := path + "." + uuid.NewString()[:8] + ".tmp"
+	if err := os.WriteFile(tmp, data, 0644); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	var renameErr error
+	for i := range writeRenameAttempts {
+		if i > 0 {
+			time.Sleep(writeRenameDelay)
+		}
+		if renameErr = os.Rename(tmp, path); renameErr == nil {
+			return nil
+		}
+	}
+	_ = os.Remove(tmp)
+	return renameErr
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Gabriel-Araujo/network_agent/internal/agent"
+	"github.com/Gabriel-Araujo/network_agent/internal/agents"
 	"github.com/Gabriel-Araujo/network_agent/internal/history"
 	"github.com/Gabriel-Araujo/network_agent/internal/turn"
 	"github.com/Gabriel-Araujo/network_agent/internal/types"
@@ -134,6 +136,17 @@ func (f *fakeProvider) handler(w http.ResponseWriter, r *http.Request) {
 	}
 	if !noUsage {
 		resp["usage"] = map[string]any{"input_tokens": 11, "output_tokens": 7, "total_tokens": 18}
+	}
+
+	if stream, _ := body["stream"].(bool); stream {
+		raw, err := json.Marshal(resp)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":"+string(raw)+"}\n\n")
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -273,11 +286,16 @@ func trocaOTurno(t *testing.T, fake composicao) {
 // sem retrieval, sem scanner de Mermaid — o provedor de mentira recebe o
 // transcript e o prompt como os recebia antes da composição entrar.
 func turnoSoDoChat(ctx context.Context, ag *agent.Agent, transcript []history.Message, input string, state turn.State) (turn.Outcome, turn.State, error) {
-	resp, _, _, err := ag.Chat(ctx, transcript, input)
+	res, err := ag.ChatTurn(ctx, transcript, input)
+	out := turn.Outcome{Prompt: input, Thinking: res.Thinking}
 	if err != nil {
-		return turn.Outcome{Prompt: input}, state, err
+		return out, state, err
 	}
-	return turn.Outcome{Text: resp.OutputText(), Prompt: input, Usage: resp.Usage}, state, nil
+	out.Text = res.Text
+	if res.Response != nil {
+		out.Usage = res.Response.Usage
+	}
+	return out, state, nil
 }
 
 // codigoDoErro exige que o erro seja o JSON estruturado da ponte e devolve o
@@ -1028,4 +1046,307 @@ func TestAskAgentGuardaOStateDoTurnoPorConversa(t *testing.T) {
 	if _, ok := a.turnState[segunda.ID]; !ok {
 		t.Error("o State do turno que falhou não foi guardado — o próximo turno re-buscaria sem motivo")
 	}
+}
+
+func TestClassifyTurnError(t *testing.T) {
+	cases := []struct {
+		name        string
+		cause       error
+		wantWhat    string
+		wantWhy     string
+		wantNextSub []string
+		forbidNext  []string
+		forbidWhat  []string
+	}{
+		{
+			name: "format failure sem device e sem plano",
+			cause: &agents.StageError{
+				Stage:       agents.StageIntent,
+				Kind:        agents.StageFailureFormat,
+				Recoverable: true,
+				HasPlan:     false,
+				Cause:       fmt.Errorf("%w: missing artifact brief.json", agents.ErrEnvelopeParse),
+			},
+			wantWhat:    "O Builder não concluiu o estágio 01-intent",
+			wantWhy:     "missing artifact brief.json",
+			wantNextSub: []string{"tente novamente", "cancelar"},
+			forbidNext:  []string{"ajuste no plano"},
+			forbidWhat:  []string{"provedor"},
+		},
+		{
+			name: "audit failure com device e com plano",
+			cause: &agents.StageError{
+				Stage:       agents.StageRender,
+				Device:      "leaf2",
+				Kind:        agents.StageFailureAudit,
+				Recoverable: true,
+				HasPlan:     true,
+				Cause:       fmt.Errorf("%w: missing router bgp", agents.ErrStageAudit),
+			},
+			wantWhat:    "O Builder não concluiu o estágio 04-render (leaf2)",
+			wantWhy:     "missing router bgp",
+			wantNextSub: []string{"tente novamente", "ajuste no plano", "cancelar"},
+			forbidWhat:  []string{"provedor"},
+		},
+		{
+			name: "audit failure nao recuperavel",
+			cause: &agents.StageError{
+				Stage:       agents.StagePlan,
+				Kind:        agents.StageFailureAudit,
+				Recoverable: false,
+				HasPlan:     false,
+				Cause:       errors.New("contrato quebrado"),
+			},
+			wantWhat:    "O Builder não concluiu o estágio 03-plan",
+			wantWhy:     "contrato quebrado",
+			wantNextSub: []string{"status"},
+		},
+		{
+			name: "llm failure em 04-render com device e plano",
+			cause: &agents.StageError{
+				Stage:       agents.StageRender,
+				Device:      "rr1",
+				Kind:        agents.StageFailureLLM,
+				Recoverable: true,
+				HasPlan:     true,
+				Cause:       errors.New("connection refused"),
+			},
+			wantWhat:    "O provedor falhou durante o estágio 04-render (rr1) do Builder",
+			wantWhy:     "connection refused",
+			wantNextSub: []string{"provedor", "tente novamente", "ajuste no plano", "cancelar"},
+		},
+		{
+			name: "operational failure em 05-validate menciona Carga em daemon e Podman",
+			cause: &agents.StageError{
+				Stage:       agents.StageValidate,
+				Kind:        agents.StageFailureOperational,
+				Recoverable: true,
+				HasPlan:     true,
+				Cause:       errors.New("podman socket unavailable"),
+			},
+			wantWhat:    "Falha operacional no estágio 05-validate do Builder",
+			wantWhy:     "podman socket unavailable",
+			wantNextSub: []string{"Carga em daemon", "Podman", "tente novamente", "ajuste no plano", "cancelar"},
+		},
+		{
+			name: "operational failure em estagio geral",
+			cause: &agents.StageError{
+				Stage:       agents.StagePlan,
+				Kind:        agents.StageFailureOperational,
+				Recoverable: true,
+				HasPlan:     false,
+				Cause:       errors.New("disk full"),
+			},
+			wantWhat:    "Falha operacional no estágio 03-plan do Builder",
+			wantWhy:     "disk full",
+			wantNextSub: []string{"causa operacional", "tente novamente", "cancelar"},
+			forbidNext:  []string{"Podman", "ajuste no plano"},
+		},
+		{
+			name: "canceled stage",
+			cause: &agents.StageError{
+				Stage:       agents.StageRender,
+				Device:      "leaf3",
+				Kind:        agents.StageFailureCanceled,
+				Recoverable: true,
+				HasPlan:     true,
+				Cause:       context.Canceled,
+			},
+			wantWhat:    "Execução do estágio 04-render (leaf3) do Builder interrompida",
+			wantWhy:     "context canceled",
+			wantNextSub: []string{"preservada", "tente novamente", "ajuste no plano", "cancelar"},
+		},
+		{
+			name:        "ErrInvalidResume",
+			cause:       fmt.Errorf("resume failed: %w", agents.ErrInvalidResume),
+			wantWhat:    "Não foi possível continuar a Run do Builder",
+			wantWhy:     "resume failed",
+			wantNextSub: []string{"status", "cancelar"},
+		},
+		{
+			name:        "ErrInvalidContract",
+			cause:       fmt.Errorf("contract: %w", agents.ErrInvalidContract),
+			wantWhat:    "Não foi possível continuar a Run do Builder",
+			wantWhy:     "contract",
+			wantNextSub: []string{"status", "cancelar"},
+		},
+		{
+			name:        "ErrInvalidRun",
+			cause:       fmt.Errorf("run state: %w", agents.ErrInvalidRun),
+			wantWhat:    "Não foi possível continuar a Run do Builder",
+			wantWhy:     "run state",
+			wantNextSub: []string{"status", "cancelar"},
+		},
+		{
+			name:        "generic provider error",
+			cause:       errors.New("502 bad gateway"),
+			wantWhat:    "O provedor não completou o turno",
+			wantWhy:     "502 bad gateway",
+			wantNextSub: []string{"provedor", "reenvie"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := classifyTurnError(tc.cause)
+			if got == nil {
+				t.Fatal("classifyTurnError returned nil")
+			}
+			if got.What != tc.wantWhat {
+				t.Errorf("What = %q, want %q", got.What, tc.wantWhat)
+			}
+			if !strings.Contains(got.Why, tc.wantWhy) {
+				t.Errorf("Why = %q, want substring %q", got.Why, tc.wantWhy)
+			}
+			for _, sub := range tc.wantNextSub {
+				if !strings.Contains(got.Next, sub) {
+					t.Errorf("Next = %q, want substring %q", got.Next, sub)
+				}
+			}
+			for _, bad := range tc.forbidNext {
+				if strings.Contains(got.Next, bad) {
+					t.Errorf("Next = %q, must not contain %q", got.Next, bad)
+				}
+			}
+			for _, bad := range tc.forbidWhat {
+				if strings.Contains(strings.ToLower(got.What), strings.ToLower(bad)) {
+					t.Errorf("What = %q, must not contain %q", got.What, bad)
+				}
+			}
+		})
+	}
+}
+
+func TestRecordFailedTurnPreservesTelemetryAndGuardsWindow(t *testing.T) {
+	a := &App{store: history.NewFileStore(t.TempDir())}
+	conv, err := a.store.Create(history.NewConversation{
+		Title:    "Telemetria de falha",
+		Provider: "test-provider",
+		Model:    "test-model",
+	})
+	if err != nil {
+		t.Fatalf("store.Create: %v", err)
+	}
+
+	stageErr := &agents.StageError{
+		Stage:       agents.StageRender,
+		Device:      "leaf2",
+		Kind:        agents.StageFailureAudit,
+		Recoverable: true,
+		HasPlan:     true,
+		Cause:       errors.New("missing hostname leaf2"),
+	}
+
+	var validUsage responses.ResponseUsage
+	validUsage.InputTokens = 3200
+	validUsage.OutputTokens = 410
+	validUsage.TotalTokens = 3610
+	validUsage.JSON.InputTokens = respjson.NewField("3200")
+	validUsage.JSON.OutputTokens = respjson.NewField("410")
+	validUsage.JSON.TotalTokens = respjson.NewField("3610")
+
+	thinking := []history.ThinkingSession{{Label: "04-render (leaf2)", Content: "verificando bgp"}}
+	warnings := []string{"aviso prévio"}
+
+	t.Run("com uso válido preserva Subagent ElapsedMs Warnings Thinking Usage e Tokens", func(t *testing.T) {
+		winCh := make(chan contextWindow, 1)
+		winCh <- contextWindow{Total: 65024, Source: agent.WindowSourceProvider}
+
+		got, err := a.recordFailedTurn(conv.ID, stageErr, turn.Outcome{
+			Subagent:    "builder",
+			Warnings:    warnings,
+			Thinking:    thinking,
+			Usage:       validUsage,
+			ContextPeak: 1900,
+		}, 1250*time.Millisecond, winCh)
+		if err != nil {
+			t.Fatalf("recordFailedTurn: %v", err)
+		}
+		msg := got.Messages[len(got.Messages)-1]
+		if msg.Status != history.StatusError || msg.Error == nil {
+			t.Fatalf("expected StatusError, got %+v", msg)
+		}
+		if msg.Subagent != "builder" {
+			t.Errorf("Subagent = %q, want builder", msg.Subagent)
+		}
+		if msg.ElapsedMs != 1250 {
+			t.Errorf("ElapsedMs = %d, want 1250", msg.ElapsedMs)
+		}
+		if !slices.Equal(msg.Warnings, warnings) {
+			t.Errorf("Warnings = %v, want %v", msg.Warnings, warnings)
+		}
+		if len(msg.Thinking) != 1 || msg.Thinking[0].Label != "04-render (leaf2)" {
+			t.Errorf("Thinking = %+v, want preserved session", msg.Thinking)
+		}
+		if msg.Usage == nil {
+			t.Fatal("Usage = nil, want projected usage")
+		}
+		if msg.Usage.Input != 3200 || msg.Usage.Output != 410 || msg.Usage.Total != 3610 ||
+			msg.Usage.ContextUsed != 1900 || msg.Usage.ContextTotal != 65024 {
+			t.Errorf("Usage = %+v, unexpected values", *msg.Usage)
+		}
+		if msg.Tokens != 410 {
+			t.Errorf("Tokens = %d, want 410", msg.Tokens)
+		}
+		if msg.Error.What != "O Builder não concluiu o estágio 04-render (leaf2)" {
+			t.Errorf("Error.What = %q", msg.Error.What)
+		}
+		// Em ProjectTranscript, Thinking é removido e a mensagem segue marcada
+		// como StatusError sem Content (filtrada fora do replay ao LLM).
+		tr := history.ProjectTranscript(got.Messages)
+		if len(tr) != 1 || tr[0].Status != history.StatusError || tr[0].Content != "" || len(tr[0].Thinking) != 0 {
+			t.Errorf("ProjectTranscript unexpected failed message: %+v", tr)
+		}
+	})
+
+	t.Run("sem uso válido não bloqueia esperando window", func(t *testing.T) {
+		neverWin := make(chan contextWindow) // nunca recebe valor
+		start := time.Now()
+		got, err := a.recordFailedTurn(conv.ID, errors.New("provedor caiu"), turn.Outcome{
+			Subagent: "builder",
+			Warnings: warnings,
+		}, 80*time.Millisecond, neverWin)
+		dur := time.Since(start)
+		if err != nil {
+			t.Fatalf("recordFailedTurn: %v", err)
+		}
+		if dur > 200*time.Millisecond {
+			t.Errorf("recordFailedTurn bloqueou %v esperando window sem usage válido", dur)
+		}
+		msg := got.Messages[len(got.Messages)-1]
+		if msg.Usage != nil || msg.Tokens != 0 {
+			t.Errorf("expected nil Usage and 0 Tokens, got Usage=%+v Tokens=%d", msg.Usage, msg.Tokens)
+		}
+		if msg.Subagent != "builder" || msg.ElapsedMs != 80 {
+			t.Errorf("expected Subagent=builder ElapsedMs=80, got %q %d", msg.Subagent, msg.ElapsedMs)
+		}
+	})
+
+	t.Run("com uso válido e window travada respeita timeout curto", func(t *testing.T) {
+		prev := windowProbeTimeout
+		windowProbeTimeout = 30 * time.Millisecond
+		t.Cleanup(func() { windowProbeTimeout = prev })
+
+		neverWin := make(chan contextWindow)
+		start := time.Now()
+		got, err := a.recordFailedTurn(conv.ID, stageErr, turn.Outcome{
+			Subagent:    "builder",
+			Usage:       validUsage,
+			ContextPeak: 1900,
+		}, 200*time.Millisecond, neverWin)
+		dur := time.Since(start)
+		if err != nil {
+			t.Fatalf("recordFailedTurn: %v", err)
+		}
+		if dur > 250*time.Millisecond {
+			t.Errorf("recordFailedTurn excedeu timeout da sonda window: %v", dur)
+		}
+		msg := got.Messages[len(got.Messages)-1]
+		if msg.Usage == nil || msg.Usage.ContextUsed != 1900 || msg.Usage.ContextTotal != 0 {
+			t.Errorf("Usage after timeout = %+v, want ContextUsed=1900 ContextTotal=0", msg.Usage)
+		}
+		if msg.Tokens != 410 {
+			t.Errorf("Tokens = %d, want 410", msg.Tokens)
+		}
+	})
 }

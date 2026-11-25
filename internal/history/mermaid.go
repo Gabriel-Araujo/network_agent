@@ -66,10 +66,12 @@ func ProjectConversation(c Conversation) Conversation {
 	return c
 }
 
-// ProjectTranscript substitutes only client-confirmed repairs for future turns.
+// ProjectTranscript substitutes only client-confirmed repairs for future turns
+// and strips Thinking sessions so they are never fed back into the conversation.
 func ProjectTranscript(messages []Message) []Message {
 	view := ProjectConversation(Conversation{Messages: messages})
 	for i := range view.Messages {
+		view.Messages[i].Thinking = nil
 		repair := view.Messages[i].MermaidRepair
 		if repair != nil && repair.State == MermaidRepairAccepted && repair.CorrectedContent != "" {
 			view.Messages[i].Content = repair.CorrectedContent

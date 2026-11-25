@@ -60,6 +60,8 @@ Each of these blocks the build while missing.
 
 ### Ask When the Request Implies It
 
+Ask an item below ONLY if the request explicitly mentions that feature and omits a required value. Otherwise apply the standard default (default VRF, normal area, point-to-point on two-router links, no redistribution, no default origination, standard reference bandwidth) in `assumptions` and do NOT ask.
+
 | Missing | Question |
 |---------|----------|
 | Link type | Does `<interface>` connect exactly two routers, or is it a shared segment? |

@@ -4,6 +4,10 @@ Removes the full mesh of N x (N-1)/2 sessions. Clients talk only to the
 reflectors; the reflectors reflect between clients, preserving
 `originator-id` and `cluster-list` to prevent loops.
 
+> Note: the two blocks below represent **two different routers** (`<reflector>/frr.conf`
+> and `<client>/frr.conf`). Never place multiple `router bgp` blocks for different
+> devices in the same `frr.conf`.
+
 ```
 ! ---- on the reflector ----
 router bgp 65000

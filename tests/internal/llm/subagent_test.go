@@ -8,6 +8,7 @@ import (
 
 	llm2 "github.com/Gabriel-Araujo/network_agent/internal/agent"
 	"github.com/Gabriel-Araujo/network_agent/internal/agent/rag"
+	"github.com/Gabriel-Araujo/network_agent/internal/config"
 	"github.com/Gabriel-Araujo/network_agent/internal/paths"
 	filetools "github.com/Gabriel-Araujo/network_agent/internal/tools/file"
 )
@@ -55,6 +56,8 @@ func TestAgentResourcesFitTheReadCap(t *testing.T) {
 // (decision 4 of .agent/generico/issues/01-quem-responde-o-nenhum.md), and it
 // is barred here instead of live.
 func TestSubagentConfigsOnDisk(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
+
 	base := &llm2.Agent{}
 	found := false
 	defaultInList := false

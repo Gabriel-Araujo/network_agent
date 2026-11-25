@@ -194,10 +194,9 @@ func CallFunction(
 			failure(call.Name, "", "", errors.New("não é uma file tool"))
 	}
 
-	// MaterialRoot semeia o espelho na primeira chamada do processo (memoizada
-	// por sync.OnceValues). Vem antes do switch porque é a raiz só-leitura dos
-	// dois usos: o destino de um caminho com prefixo e o diretório que a escrita
-	// não pode alcançar.
+	// MaterialRoot reconcilia o espelho com o material embutido no binário.
+	// Vem antes do switch porque é a raiz só-leitura dos dois usos: o destino
+	// de um caminho com prefixo e o diretório que a escrita não pode alcançar.
 	appRoot, err := config.MaterialRoot()
 	if err != nil {
 		log.Error("falha ao resolver a raiz do material do agente", "name", call.Name, "err", err)
@@ -234,4 +233,218 @@ func CallFunction(
 		return responses.ResponseInputItemParamOfFunctionCallOutput("Error: Called invalid function"),
 			failure(call.Name, args[key], root, errors.New("não é uma file tool"))
 	}
+}
+
+// WorkspaceWriteResult descreve o resultado de uma gravação direta no Workspace.
+type WorkspaceWriteResult struct {
+	Path     string // caminho resolvido gravado (separadores '/')
+	Replaced bool   // true se sobrescreveu um arquivo já existente
+	Notice   string // cabeçalho "Created new file: <path>" ou "Replaced existing file: <path>"
+}
+
+// WriteWorkspaceFile grava content em filePath dentro do Workspace reutilizando
+// exatamente as mesmas guardas de rootFor (ErrNoWorkspace, ErrWorkspaceGone,
+// ErrReadOnlyRoot) aplicadas às file tools. Em recusa ou erro de I/O, devolve
+// um *Report tipado pronto para virar Aviso no turno.
+func WriteWorkspaceFile(workspace, filePath, content string) (WorkspaceWriteResult, *Report) {
+	appRoot, err := config.MaterialRoot()
+	if err != nil {
+		log.Error("falha ao resolver a raiz do material do agente", "tool", filetools.WRITE_TOOL_NAME, "err", err)
+		return WorkspaceWriteResult{}, failure(filetools.WRITE_TOOL_NAME, filePath, "", fmt.Errorf("resolvendo a raiz do material do agente: %w", err))
+	}
+
+	root, refusal, fail := rootFor(appRoot, filetools.WRITE_TOOL_NAME, filePath, workspace)
+	if refusal != "" {
+		return WorkspaceWriteResult{}, fail
+	}
+
+	out, err := filetools.WriteFile(root, filePath, content)
+	if err != nil {
+		return WorkspaceWriteResult{}, failure(filetools.WRITE_TOOL_NAME, filePath, root, err)
+	}
+
+	return parseWorkspaceWriteResult(out), nil
+}
+
+func parseWorkspaceWriteResult(out string) WorkspaceWriteResult {
+	header, _, _ := strings.Cut(out, "\n")
+	replaced := strings.HasPrefix(header, filetools.WRITE_REPLACED_NOTICE)
+	resolved := strings.TrimPrefix(header, filetools.WRITE_CREATED_NOTICE)
+	resolved = strings.TrimPrefix(resolved, filetools.WRITE_REPLACED_NOTICE)
+	return WorkspaceWriteResult{
+		Path:     resolved,
+		Replaced: replaced,
+		Notice:   header,
+	}
+}
+
+// WorkspaceBatchFile descreve um arquivo a gravar no Workspace em lote.
+type WorkspaceBatchFile struct {
+	Path    string
+	Content string
+}
+
+// batchWriteFileFn é costura interna de teste para injetar falha de I/O no meio
+// de WriteWorkspaceBatch sem depender de permissões específicas de SO.
+var batchWriteFileFn = filetools.WriteFile
+
+// WriteWorkspaceBatch grava um lote de arquivos no Workspace com pré-validação
+// completa antes de tocar o disco e rollback best-effort em ordem reversa caso
+// ocorra erro de I/O no meio do lote:
+//  1. Resolve MaterialRoot e valida rootFor uma única vez (recusa de raiz como
+//     ErrNoWorkspace, ErrWorkspaceGone ou ErrReadOnlyRoot devolve 1 único Report).
+//  2. Valida util.SafePath, destino não-diretório e limite MAX_EDIT_FILE_SIZE
+//     para todos os arquivos antes da primeira escrita.
+//  3. Captura snapshot em memória de arquivos pré-existentes e registra
+//     subdiretórios recém-criados sob root.
+//  4. Em falha de escrita no arquivo j, restaura sobrescritos atomicamente,
+//     remove recém-criados e remove subdiretórios vazios criados no lote.
+func WriteWorkspaceBatch(workspace string, files []WorkspaceBatchFile) ([]WorkspaceWriteResult, []Report) {
+	if len(files) == 0 {
+		return nil, nil
+	}
+
+	appRoot, err := config.MaterialRoot()
+	if err != nil {
+		log.Error("falha ao resolver a raiz do material do agente", "tool", filetools.WRITE_TOOL_NAME, "err", err)
+		return nil, []Report{*failure(filetools.WRITE_TOOL_NAME, "", "", fmt.Errorf("resolvendo a raiz do material do agente: %w", err))}
+	}
+
+	// Valida a raiz do Workspace uma única vez antes de inspecionar arquivos
+	// individuais, garantindo um único Report consolidado em ErrNoWorkspace,
+	// ErrWorkspaceGone ou ErrReadOnlyRoot no nível da pasta.
+	root, refusal, fail := rootFor(appRoot, filetools.WRITE_TOOL_NAME, "", workspace)
+	if refusal != "" {
+		return nil, []Report{*fail}
+	}
+
+	// Pré-validação integral de todos os arquivos antes de tocar o disco.
+	absPaths := make([]string, len(files))
+	for i, f := range files {
+		if _, fRefusal, fFail := rootFor(appRoot, filetools.WRITE_TOOL_NAME, f.Path, workspace); fRefusal != "" {
+			return nil, []Report{*fFail}
+		}
+		absPath, sErr := util.SafePath(root, f.Path)
+		if sErr != nil {
+			return nil, []Report{*failure(filetools.WRITE_TOOL_NAME, f.Path, root, fmt.Errorf("%w: %w", filetools.ErrOutsideRoot, sErr))}
+		}
+		if info, statErr := os.Stat(absPath); statErr == nil && info.IsDir() {
+			return nil, []Report{*failure(filetools.WRITE_TOOL_NAME, f.Path, root, fmt.Errorf("destino já existe como diretório: %s", f.Path))}
+		}
+		if len(f.Content) > filetools.MAX_EDIT_FILE_SIZE {
+			return nil, []Report{*failure(filetools.WRITE_TOOL_NAME, f.Path, root, filetools.ErrTooLarge)}
+		}
+		absPaths[i] = absPath
+	}
+
+	type writtenEntry struct {
+		relPath   string
+		absPath   string
+		existed   bool
+		prevBytes []byte
+		result    WorkspaceWriteResult
+	}
+
+	cleanRoot := filepath.Clean(root)
+	createdDirSet := make(map[string]bool)
+	var createdDirs []string
+	recordMissingParentDirs := func(absFile string) {
+		var chain []string
+		for d := filepath.Dir(absFile); d != "" && d != cleanRoot; {
+			if _, statErr := os.Stat(d); statErr == nil {
+				break
+			}
+			if !createdDirSet[d] {
+				chain = append(chain, d)
+			}
+			parent := filepath.Dir(d)
+			if parent == d {
+				break
+			}
+			d = parent
+		}
+		for _, d := range chain {
+			createdDirSet[d] = true
+			createdDirs = append(createdDirs, d)
+		}
+	}
+
+	written := make([]writtenEntry, 0, len(files))
+	results := make([]WorkspaceWriteResult, 0, len(files))
+
+	rollback := func(origPath string, origErr error) ([]WorkspaceWriteResult, []Report) {
+		reports := []Report{*failure(filetools.WRITE_TOOL_NAME, origPath, root, origErr)}
+		var rollbackErrs []string
+		var unReverted []WorkspaceWriteResult
+
+		for i := len(written) - 1; i >= 0; i-- {
+			entry := written[i]
+			if entry.existed {
+				if _, rErr := filetools.WriteFile(root, entry.relPath, string(entry.prevBytes)); rErr != nil {
+					rollbackErrs = append(rollbackErrs, fmt.Sprintf("restaurando %s: %v", entry.relPath, rErr))
+					unReverted = append(unReverted, entry.result)
+				}
+			} else {
+				if rErr := os.Remove(entry.absPath); rErr != nil && !os.IsNotExist(rErr) {
+					rollbackErrs = append(rollbackErrs, fmt.Sprintf("removendo %s: %v", entry.relPath, rErr))
+					unReverted = append(unReverted, entry.result)
+				}
+			}
+		}
+
+		// Remove subdiretórios criados no lote do mais profundo para o mais raso
+		// (os.Remove só remove se estiverem vazios).
+		for i := 0; i < len(createdDirs); i++ {
+			for j := i + 1; j < len(createdDirs); j++ {
+				if len(createdDirs[j]) > len(createdDirs[i]) {
+					createdDirs[i], createdDirs[j] = createdDirs[j], createdDirs[i]
+				}
+			}
+		}
+		for _, dir := range createdDirs {
+			_ = os.Remove(dir)
+		}
+
+		if len(rollbackErrs) > 0 {
+			reports = append(reports, *failure(filetools.WRITE_TOOL_NAME, origPath, root,
+				fmt.Errorf("falha ao reverter lote no Workspace: %s", strings.Join(rollbackErrs, "; "))))
+			return unReverted, reports
+		}
+		return nil, reports
+	}
+
+	for i, f := range files {
+		absPath := absPaths[i]
+		recordMissingParentDirs(absPath)
+
+		var existed bool
+		var prevBytes []byte
+		data, rErr := os.ReadFile(absPath)
+		switch {
+		case rErr == nil:
+			existed = true
+			prevBytes = data
+		case os.IsNotExist(rErr):
+			existed = false
+		default:
+			return rollback(f.Path, fmt.Errorf("lendo estado anterior de %s: %w", f.Path, rErr))
+		}
+
+		out, wErr := batchWriteFileFn(root, f.Path, f.Content)
+		if wErr != nil {
+			return rollback(f.Path, wErr)
+		}
+
+		res := parseWorkspaceWriteResult(out)
+		written = append(written, writtenEntry{
+			relPath:   f.Path,
+			absPath:   absPath,
+			existed:   existed,
+			prevBytes: prevBytes,
+			result:    res,
+		})
+		results = append(results, res)
+	}
+
+	return results, nil
 }

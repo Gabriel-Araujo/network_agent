@@ -1,4 +1,4 @@
-import { useState, type CSSProperties } from 'react'
+import { memo, useState, type CSSProperties } from 'react'
 import {
   ActionButton,
   Menu,
@@ -81,7 +81,7 @@ interface TitlebarProps {
   onReconnect: () => void
 }
 
-export default function Titlebar({
+const Titlebar = memo(function Titlebar({
   sidebarExpanded,
   onToggleSidebar,
   onOpenLogs,
@@ -207,4 +207,7 @@ export default function Titlebar({
       <WindowControls />
     </header>
   )
-}
+})
+
+export default Titlebar
+

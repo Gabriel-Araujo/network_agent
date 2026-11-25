@@ -11,6 +11,7 @@ export {
     Message,
     Role,
     Status,
+    ThinkingSession,
     TokenUsage,
     ToolCall
 } from "./models.js";

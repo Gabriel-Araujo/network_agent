@@ -87,7 +87,8 @@ export function CreateProvider(p: types$0.Provider): $CancellablePromise<types$0
 }
 
 /**
- * DeleteConversation apaga a conversa do disco.
+ * DeleteConversation apaga a conversa do disco e limpa a Run tree do Builder
+ * caso a Run ativa pertença à Conversa removida.
  */
 export function DeleteConversation(id: string): $CancellablePromise<void> {
     return $Call.ByID(1702807921, id);

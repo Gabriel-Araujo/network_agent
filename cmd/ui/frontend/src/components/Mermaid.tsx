@@ -15,7 +15,7 @@ import Refresh from '@react-spectrum/s2/icons/Refresh'
 import ZoomFitToScreen from '@react-spectrum/s2/icons/ZoomFitToScreen'
 import ZoomIn from '@react-spectrum/s2/icons/ZoomIn'
 import ZoomOut from '@react-spectrum/s2/icons/ZoomOut'
-import { type PointerEvent, type ReactNode, useEffect, useRef, useState } from 'react'
+import { memo, type PointerEvent, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import { render } from 'pele'
 import { peleErrorMessage } from '../mermaidBlocks'
 import CodeBlock, { mono } from './CodeBlock'
@@ -146,7 +146,7 @@ function Tool({ label, onPress, children }: { label: string; onPress: () => void
 // mailto, tel), com `rel="noopener"` — um `click ... href "javascript:..."` não
 // vira link. O tema sai das variáveis `--pele-*` do `canvas`, acima.
 // Tudo medido em `.agent/ui/assets/03-fallback-diagrama/probe-pele.txt`.
-export default function Mermaid({ code }: { code: string }) {
+const Mermaid = memo(function Mermaid({ code }: { code: string }) {
   const [showSource, setShowSource] = useState(false)
   const [scale, setScale] = useState(1)
   const [position, setPosition] = useState<DiagramPosition>({ x: 0, y: 0 })
@@ -155,13 +155,13 @@ export default function Mermaid({ code }: { code: string }) {
   const root = useRef<HTMLDivElement>(null)
   const viewport = useRef<HTMLDivElement>(null)
   const diagram = useRef<HTMLDivElement>(null)
-  let svg = ''
-  let failure: unknown = null
-  try {
-    svg = render(code).svg
-  } catch (e) {
-    failure = e
-  }
+  const { svg, failure } = useMemo(() => {
+    try {
+      return { svg: render(code).svg, failure: null as unknown }
+    } catch (e) {
+      return { svg: '', failure: e }
+    }
+  }, [code])
 
   const setZoom = (nextScale: number) => setScale(Math.min(MAX_SCALE, Math.max(MIN_SCALE, nextScale)))
 
@@ -313,4 +313,7 @@ export default function Mermaid({ code }: { code: string }) {
       )}
     </div>
   )
-}
+})
+
+export default Mermaid
+

@@ -256,16 +256,101 @@ function App() {
     return () => window.clearTimeout(connectionTimer.current)
   }, [bridge, loadConversations, refreshContextWindow, pollConnection])
 
+  // Fila de deltas do stream (thinking + tokens), drenada no máximo uma vez por
+  // frame via requestAnimationFrame. Evita rajadas de setTabState/re-renders
+  // quando o provedor emite muitos deltas em sequência.
+  type PendingStreamEvent =
+    | { kind: 'thinking'; convId: string; sessionId: string; label?: string; delta: string; done: boolean }
+    | { kind: 'token'; convId: string; token: string }
+  const streamQueueRef = useRef<PendingStreamEvent[]>([])
+  const streamRafRef = useRef<number | null>(null)
+
+  const flushStreamQueue = useCallback(() => {
+    if (streamRafRef.current != null) {
+      window.cancelAnimationFrame(streamRafRef.current)
+      streamRafRef.current = null
+    }
+    const batch = streamQueueRef.current
+    if (batch.length === 0) return
+    streamQueueRef.current = []
+
+    setTabState((s) => {
+      let tabsChanged = false
+      const nextTabs = s.tabs.map((t) => {
+        let msgs = t.messages
+        let live = msgs.at(-1)
+        if (!isLive(live) || live!.status !== 'streaming') return t
+
+        let m = live!
+        let changed = false
+        let thinking = m.thinking
+
+        for (const ev of batch) {
+          if (ev.convId !== t.id) continue
+          if (ev.kind === 'token') {
+            m = { ...m, content: m.content + ev.token }
+            changed = true
+          } else {
+            const list = thinking ? [...thinking] : []
+            const idx = list.findIndex((item) => item.id === ev.sessionId)
+            if (idx >= 0) {
+              const cur = list[idx]
+              list[idx] = {
+                ...cur,
+                label: ev.label ?? cur.label,
+                content: cur.content + ev.delta,
+                streaming: !ev.done,
+              }
+            } else {
+              list.push({ id: ev.sessionId, label: ev.label, content: ev.delta, streaming: !ev.done })
+            }
+            thinking = list
+            changed = true
+          }
+        }
+
+        if (!changed) return t
+        tabsChanged = true
+        const updated: Message = thinking !== m.thinking ? { ...m, thinking } : m
+        return { ...t, messages: [...msgs.slice(0, -1), updated] }
+      })
+      return tabsChanged ? { ...s, tabs: nextTabs } : s
+    })
+  }, [])
+
+  const enqueueStreamEvent = useCallback(
+    (ev: PendingStreamEvent) => {
+      streamQueueRef.current.push(ev)
+      if (streamRafRef.current == null) {
+        streamRafRef.current = window.requestAnimationFrame(flushStreamQueue)
+      }
+    },
+    [flushStreamQueue],
+  )
+
+  // Sessão de Thinking em tempo real: cada sessionId vira um elemento próprio
+  // na lista da bolha ao vivo (nunca concatena sessões distintas, mesmo seguidas).
+  const appendThinking = useCallback(
+    (payload: any) => {
+      const convId = payload?.conversationId
+      const sessionId = payload?.sessionId
+      if (!convId || !sessionId) return
+      const label = typeof payload?.label === 'string' && payload.label ? payload.label : undefined
+      const delta = typeof payload?.delta === 'string' ? payload.delta : ''
+      const done = !!payload?.done
+      enqueueStreamEvent({ kind: 'thinking', convId, sessionId, label, delta, done })
+    },
+    [enqueueStreamEvent],
+  )
+
   // Token do turno em voo, na aba da Conversa dele, focada ou não.
   const appendToken = useCallback(
     (payload: any) => {
       const token = payload?.token ?? ''
       if (!token || !payload?.conversationId) return
-      patchTurn(payload.conversationId, (m) =>
-        m.status === 'streaming' ? { ...m, content: m.content + token } : m,
-      )
+      enqueueStreamEvent({ kind: 'token', convId: payload.conversationId, token })
     },
-    [patchTurn],
+    [enqueueStreamEvent],
   )
 
   // Fim do stream. O texto autoritativo chega em seguida, na conversa que o
@@ -274,9 +359,18 @@ function App() {
   const onAgentDone = useCallback(
     (payload: any) => {
       if (!payload?.conversationId) return
-      patchTurn(payload.conversationId, (m) => (m.status === 'streaming' ? { ...m, status: 'done' } : m))
+      flushStreamQueue()
+      patchTurn(payload.conversationId, (m) =>
+        m.status === 'streaming'
+          ? {
+              ...m,
+              status: 'done',
+              thinking: m.thinking?.map((s) => (s.streaming ? { ...s, streaming: false } : s)),
+            }
+          : m,
+      )
     },
-    [patchTurn],
+    [flushStreamQueue, patchTurn],
   )
 
   // Aplica a conversa como ela ficou no disco — a MESMA projeção que reabre
@@ -285,6 +379,10 @@ function App() {
   // conversa apagada durante o turno não ressuscita na lista.
   const applyConversation = useCallback(
     (conv: Conversation) => {
+      // Descarta deltas ainda enfileirados desta conversa: o disco é autoritativo.
+      if (streamQueueRef.current.length > 0) {
+        streamQueueRef.current = streamQueueRef.current.filter((ev) => ev.convId !== conv.id)
+      }
       setConversations((prev) => {
         if (!prev.some((c) => c.id === conv.id)) return prev
         return sortByUpdatedDesc(prev.map((c) => (c.id === conv.id ? conv : c)))
@@ -292,8 +390,8 @@ function App() {
       patchTab(conv.id, (prev) => {
         const disk = toUiMessages(conv.messages)
         // Balão do turno ao vivo mantém o id que já está na tela quando
-        // role+conteúdo batem: trocar a chave remontaria o balão e a animação
-        // de entrada rodaria de novo sobre texto que já estava visível. O id
+        // role+conteúdo batem: trocar a chave remontaria o balão (e fecharia
+        // accordions de Thinking abertos pelo usuário durante o turno). O id
         // persistido segue no `persistentId` — é ele que o reparo de diagrama
         // usa para falar com a ponte (o id da tela é só uma chave de render).
         for (let i = 0; i < prev.length && i < disk.length; i++) {
@@ -313,6 +411,7 @@ function App() {
   // da sidebar.
   const failTurn = useCallback(
     (convId: string | null, be: BridgeError) => {
+      flushStreamQueue()
       if (!convId) {
         setSidebarError(be)
         return
@@ -320,10 +419,11 @@ function App() {
       patchTurn(convId, (m) => ({
         ...m,
         status: 'error',
+        thinking: m.thinking?.map((s) => (s.streaming ? { ...s, streaming: false } : s)),
         error: { what: be.what, why: be.why, next: be.next },
       }))
     },
-    [patchTurn],
+    [flushStreamQueue, patchTurn],
   )
 
   // Estado do reparo de diagrama na mensagem dona da resposta. O alvo é o id
@@ -338,18 +438,22 @@ function App() {
     [patchTab],
   )
 
-  // Streaming do agente (Go -> UI). Os eventos levam a conversa e a mensagem;
-  // só estes dois têm produtor no Go — o `agent:toolcall` escutado aqui nunca
-  // teve produtor e saiu (tool calls da UI vêm do transcript do disco).
+  // Streaming do agente (Go -> UI): Thinking em tempo real + tokens finais + done.
   useEffect(() => {
     if (bridge !== 'ready') return
+    const offThinking = Events.On('agent:thinking', (e) => appendThinking(e.data))
     const offToken = Events.On('agent:token', (e) => appendToken(e.data))
     const offDone = Events.On('agent:done', (e) => onAgentDone(e.data))
     return () => {
+      offThinking()
       offToken()
       offDone()
+      if (streamRafRef.current != null) {
+        window.cancelAnimationFrame(streamRafRef.current)
+        streamRafRef.current = null
+      }
     }
-  }, [bridge, appendToken, onAgentDone])
+  }, [bridge, appendThinking, appendToken, onAgentDone])
 
   // Envia pela aba `key` (a Início ou uma Conversa). Um turno por vez no app:
   // enquanto ele roda, o envio fica bloqueado em todas as abas.
@@ -462,25 +566,28 @@ function App() {
 
   // Nova conversa: foca a Início e põe o cursor no composer dela, sem apagar o
   // rascunho. O campo só fica focável depois que o painel aparece.
-  const newChat = () => {
+  const newChat = useCallback(() => {
     setTabState((s) => ({ ...s, focused: HOME }))
     requestAnimationFrame(() => homeDock.current?.focus())
-  }
+  }, [])
 
   // Abrir uma Conversa foca a aba dela, ou abre uma no fim da barra, focada. A
   // aba nova lê o que a lista gorda já entregou: sem Get separado e sem ida
   // extra ao disco. Se esta é a Conversa do turno em voo, um balão de streaming
   // volta à tela para os tokens que ainda chegarem — o disco é a fonte no fim.
-  const openConversation = (c: Conversation) => {
-    setTabState((s) => {
-      if (s.tabs.some((t) => t.id === c.id)) return { ...s, focused: c.id }
-      const ui = toUiMessages(c.messages)
-      if (turnConvId === c.id) {
-        ui.push({ id: 'live-' + c.id, role: 'agent', content: '', status: 'streaming' })
-      }
-      return { tabs: [...s.tabs, { id: c.id, messages: ui }], focused: c.id }
-    })
-  }
+  const openConversation = useCallback(
+    (c: Conversation) => {
+      setTabState((s) => {
+        if (s.tabs.some((t) => t.id === c.id)) return { ...s, focused: c.id }
+        const ui = toUiMessages(c.messages)
+        if (turnConvId === c.id) {
+          ui.push({ id: 'live-' + c.id, role: 'agent', content: '', status: 'streaming' })
+        }
+        return { tabs: [...s.tabs, { id: c.id, messages: ui }], focused: c.id }
+      })
+    },
+    [turnConvId],
+  )
 
   // Ctrl+W fecha a aba focada; na Início, não faz nada.
   useEffect(() => {
@@ -513,7 +620,7 @@ function App() {
   )
 
   // A confirmação é o AlertDialog da Sidebar: aqui o disco já pode ser tocado.
-  const deleteConversation = async (target: Conversation) => {
+  const deleteConversation = useCallback(async (target: Conversation) => {
     if (!inWails()) return
     try {
       await GoApp.DeleteConversation(target.id)
@@ -524,12 +631,12 @@ function App() {
     } catch (e) {
       setSidebarError(parseBridgeError(e))
     }
-  }
+  }, [])
 
   // O chip do Workspace: o mesmo PickWorkspace das Configurações, que já grava.
   // Cancelar devolve a configuração como está. A falha cai no card da sidebar,
   // o único lugar de erro fora de um dialog.
-  const pickWorkspace = async () => {
+  const pickWorkspace = useCallback(async () => {
     if (!inWails()) return
     try {
       setConfig(await GoApp.PickWorkspace())
@@ -537,7 +644,7 @@ function App() {
     } catch (e) {
       setSidebarError(parseBridgeError(e))
     }
-  }
+  }, [pollConnection])
 
   // Os recentes do menu do chip: o Go confere cada pasta no disco, a cada abertura.
   const [recents, setRecents] = useState<RecentWorkspace[]>([])
@@ -558,24 +665,41 @@ function App() {
   // Trocar por um recente. Se a pasta sumiu entre abrir o menu e clicar, o Go
   // recusa e nada muda: devolve false, o menu reabre com o item desabilitado e
   // não há toast nem card. Qualquer outra falha cai no card da sidebar.
-  const pickRecentWorkspace = async (path: string) => {
-    if (!inWails()) return true
-    try {
-      setConfig(await GoApp.PickRecentWorkspace(path))
-      pollConnection()
-      return true
-    } catch (e) {
-      const list = await refreshRecents()
-      if (list.some((r) => r.path === path && !r.exists)) return false
-      setSidebarError(parseBridgeError(e))
-      return true
-    }
-  }
+  const pickRecentWorkspace = useCallback(
+    async (path: string) => {
+      if (!inWails()) return true
+      try {
+        setConfig(await GoApp.PickRecentWorkspace(path))
+        pollConnection()
+        return true
+      } catch (e) {
+        const list = await refreshRecents()
+        if (list.some((r) => r.path === path && !r.exists)) return false
+        setSidebarError(parseBridgeError(e))
+        return true
+      }
+    },
+    [pollConnection, refreshRecents],
+  )
 
-  // Identidades estáveis para o modal de configurações. Props inline geravam um
-  // `load` novo a cada render do App, o que reexecutava o efeito de foco do modal
-  // (roubando o foco dos inputs) e alimentava um loop de GetConfig.
+  // Identidades estáveis para o modal de configurações e para os componentes
+  // memoizados do shell (Titlebar, Sidebar, TabBar, LogDrawer, Home) — evita
+  // re-renderizar a casca inteira a cada delta de streaming.
+  const toggleSidebar = useCallback(() => setSidebarExpanded((v) => !v), [])
+  const toggleLogs = useCallback(() => setLogsOpen((v) => !v), [])
+  const closeLogs = useCallback(() => setLogsOpen(false), [])
+  const openSettings = useCallback(() => setSettingsOpen(true), [])
   const closeSettings = useCallback(() => setSettingsOpen(false), [])
+  const dismissSidebarError = useCallback(() => setSidebarError(null), [])
+  const selectTab = useCallback(
+    (k: string | number) => setTabState((s) => ({ ...s, focused: String(k) })),
+    [],
+  )
+  const closeTabById = useCallback(
+    (id: string) => setTabState((s) => closeTab(s, id)),
+    [],
+  )
+  const fillHomeSuggestion = useCallback((t: string) => homeDock.current?.fill(t), [])
   const handleConfigChanged = useCallback(
     (c: AppConfig) => {
       setConfig(c)
@@ -591,6 +715,10 @@ function App() {
 
   // Provedor + modelo exibidos no topo (vindos das Configurações).
   const active = useMemo(() => activeModel(config), [config])
+  const activeLabel = useMemo(
+    () => (active ? { provider: active.provider.name, model: active.model.name } : null),
+    [active],
+  )
 
   // Por que o envio está bloqueado, ou null quando não está. Fonte única: o
   // dock e o alerta discordarem é a família do defeito do ticket 13 — duas
@@ -627,6 +755,22 @@ function App() {
 
   const titleOf = (id: string) => conversations.find((c) => c.id === id)?.title ?? ''
   const focused = tabState.focused
+  // Lista estável de abas para a TabBar: só muda quando abre/fecha aba,
+  // renomeia conversa ou troca o turno ativo — nunca a cada delta de stream.
+  const tabIdsKey = tabState.tabs.map((t) => t.id).join('\0')
+  const tabInfos = useMemo(() => {
+    if (!tabIdsKey) return []
+    const byId = new Map(conversations.map((c) => [c.id, c.title]))
+    return tabIdsKey.split('\0').map((id) => ({
+      id,
+      title: byId.get(id) ?? '',
+      busy: id === turnConvId,
+    }))
+  }, [tabIdsKey, conversations, turnConvId])
+  const focusedConversation = useMemo(
+    () => conversations.find((c) => c.id === focused) ?? null,
+    [conversations, focused],
+  )
   // O título da aba do turno, para a linha "Newton está respondendo em …" nas outras abas.
   const busyIn = (key: string) => (turnConvId && key !== turnConvId ? titleOf(turnConvId) : undefined)
 
@@ -635,7 +779,7 @@ function App() {
   const panel = (key: string, messages: Message[]) => (
     <TabPanel key={key} id={key} shouldForceMount className={({ isInert }) => tabPanel({ isInert })}>
       {key === HOME ? (
-        <Home onSuggestion={(t) => homeDock.current?.fill(t)} />
+        <Home onSuggestion={fillHomeSuggestion} />
       ) : (
         <ChatArea messages={messages} isWorking={isWorking} />
       )}
@@ -654,16 +798,16 @@ function App() {
     <div className={shell}>
       <Titlebar
         sidebarExpanded={sidebarExpanded}
-        onToggleSidebar={() => setSidebarExpanded((v) => !v)}
-        onOpenLogs={() => setLogsOpen((v) => !v)}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onToggleSidebar={toggleSidebar}
+        onOpenLogs={toggleLogs}
+        onOpenSettings={openSettings}
         workspace={config?.workspace ?? ''}
         onPickWorkspace={pickWorkspace}
         recents={recents}
         onOpenRecents={refreshRecents}
         onPickRecent={pickRecentWorkspace}
         workspaceLocked={isWorking}
-        active={active ? { provider: active.provider.name, model: active.model.name } : null}
+        active={activeLabel}
         connection={connection}
         onReconnect={reconnectNow}
       />
@@ -680,7 +824,7 @@ function App() {
           onRename={renameConversation}
           onDelete={deleteConversation}
           onReload={loadConversations}
-          onDismissError={() => setSidebarError(null)}
+          onDismissError={dismissSidebarError}
         />
 
         {/* As Abas: a barra no topo do conteúdo e um painel por aba, todos montados
@@ -688,12 +832,12 @@ function App() {
         <Tabs
           className={content}
           selectedKey={focused}
-          onSelectionChange={(k) => setTabState((s) => ({ ...s, focused: String(k) }))}
+          onSelectionChange={selectTab}
         >
           <TabBar
             selected={focused}
-            tabs={tabState.tabs.map((t) => ({ id: t.id, title: titleOf(t.id), busy: t.id === turnConvId }))}
-            onClose={(id) => setTabState((s) => closeTab(s, id))}
+            tabs={tabInfos}
+            onClose={closeTabById}
           />
           <div className={panels}>
             {panel(HOME, [])}
@@ -703,12 +847,12 @@ function App() {
 
         {/* A gaveta fica montada para animar a largura ao abrir e ao fechar; fechada, é inerte. */}
         <div className={logsColumn({ isOpen: logsOpen })} inert={!logsOpen}>
-          <LogDrawer open={logsOpen} onClose={() => setLogsOpen(false)} />
+          <LogDrawer open={logsOpen} onClose={closeLogs} />
         </div>
       </div>
 
       <StatusBar
-        conversation={conversations.find((c) => c.id === focused) ?? null}
+        conversation={focusedConversation}
         contextWindow={contextWindow}
       />
 
