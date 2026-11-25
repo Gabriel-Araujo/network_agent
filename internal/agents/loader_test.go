@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Gabriel-Araujo/network_agent/internal/config"
@@ -43,9 +44,9 @@ func TestLoadRealBuilderFromMirror(t *testing.T) {
 		{1, "01-intent", ExecutorLLM, "", "questions.md", 5, 2},
 		{2, "02-evidence", ExecutorScript, "", "", 1, 1},
 		{3, "03-plan", ExecutorLLM, "always", "", 9, 2},
-		{4, "04-render", ExecutorLLM, "", "", 8, 3},
+		{4, "04-render", ExecutorLLM, "", "", 9, 3},
 		{5, "05-validate", ExecutorScript, "", "", 1, 1},
-		{6, "06-review", ExecutorLLM, "", "", 9, 1},
+		{6, "06-review", ExecutorLLM, "", "", 9, 2},
 	}
 
 	if len(ag.Stages) != len(wantStages) {
@@ -82,8 +83,8 @@ func TestLoadRealBuilderFromMirror(t *testing.T) {
 	if len(render.Outputs) < 2 || render.Outputs[1].Location != "daemons" {
 		t.Fatalf("04-render outputs[1] = %+v", render.Outputs)
 	}
-	if render.Outputs[1].Format != "Only when the plan called for it (`<daemon>=yes|no`)" {
-		t.Errorf("04-render daemons Format = %q", render.Outputs[1].Format)
+	if !strings.Contains(render.Outputs[1].Format, "`<daemon>=yes|no`") {
+		t.Errorf("04-render daemons Format = %q, want `<daemon>=yes|no`", render.Outputs[1].Format)
 	}
 }
 
@@ -260,6 +261,47 @@ description: Test.
 				t.Errorf("LoadFromDir error = %v, want %v", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestCanonicalDeviceSlugAndStrictDeviceDir(t *testing.T) {
+	valid := []struct {
+		label string
+		want  string
+	}{
+		{"RR1", "rr1"},
+		{"  Leaf_01  ", "leaf-01"},
+		{"edge.core/02", "edge-core-02"},
+		{"dc1---spine2", "dc1-spine2"},
+		{"r1", "r1"},
+	}
+	for _, tc := range valid {
+		got, err := CanonicalDeviceSlug(tc.label)
+		if err != nil {
+			t.Errorf("CanonicalDeviceSlug(%q) unexpected error: %v", tc.label, err)
+		}
+		if got != tc.want {
+			t.Errorf("CanonicalDeviceSlug(%q) = %q, want %q", tc.label, got, tc.want)
+		}
+	}
+
+	invalidLabels := []string{"", "   ", "---", "___", "CON", "prn", "Aux", "nul", "COM1", "com9", "LPT1", "lpt9"}
+	for _, label := range invalidLabels {
+		if slug, err := CanonicalDeviceSlug(label); err == nil {
+			t.Errorf("CanonicalDeviceSlug(%q) = %q, want error", label, slug)
+		}
+	}
+
+	invalidDirs := []string{"RR1", "leaf_1", "edge.1", "-r1", "con", "aux", "nul", "com1", "lpt9", "a/b", ".."}
+	for _, dir := range invalidDirs {
+		if err := validateDeviceDir(dir); err == nil {
+			t.Errorf("validateDeviceDir(%q) = nil, want error", dir)
+		}
+	}
+	for _, dir := range []string{"rr1", "leaf-1", "edge01", "com10", "con1"} {
+		if err := validateDeviceDir(dir); err != nil {
+			t.Errorf("validateDeviceDir(%q) unexpected error: %v", dir, err)
+		}
 	}
 }
 

@@ -27,33 +27,64 @@ of here: the plan names blocks, not commands.
 ## Process
 
 Write `plan.md` with these exact seven English `##` headings in this exact
-order. Write the prose under each heading in the user's language while keeping
-the seven headings verbatim in English:
+order (do NOT add an 8th `## Canonical shape` heading inside `plan.md` — that
+belongs only in `example.md`). Write the prose under each heading in the user's
+language while keeping the seven headings verbatim in English:
 
-1. `## Files touched`: `frr.conf` always, `daemons` or `vtysh.conf` only if
-   daemon enablement changes. Say which and why.
-2. `## Daemons`: which stay enabled. Every daemon beyond the pack's minimum
-   gets a one-line justification.
+1. `## Files touched`:
+   - Count topology **exclusively** over devices with `managed: true` in
+     `brief.json` (never include `managed: false` external peers).
+   - List **exclusively** the FRR configuration artifacts that stage `04-render`
+     will emit — one bullet per file, starting with the relative path in
+     backticks: `` - `<path>` — <reason> ``.
+   - **Do NOT list `README.md`** (or `review.md`) here — `README.md` is
+     generated later by stage `06-review` at delivery time.
+   - **Single managed FRR device** (`len(managed) == 1`, regardless of how many
+     `managed: false` peers exist): flat root layout:
+     - `` - `frr.conf` — <reason> `` (mandatory)
+     - `` - `daemons` — <reason> `` and/or `` - `vtysh.conf` — <reason> `` ONLY
+       when daemon enablement changes.
+   - **Multi-device topology** (`len(managed) >= 2`): every artifact MUST live
+     under `<slug>/` where `<slug>` is the canonical lowercase `[a-z0-9-]` slug
+     derived from each `managed: true` device's `label` (e.g. `rr1`, `leaf1`,
+     `edge-01`; no uppercase, `_`, or `.`):
+     - `` - `<slug>/frr.conf` — <reason> `` (mandatory for every managed device)
+     - `` - `<slug>/daemons` — <reason> `` and/or `` - `<slug>/vtysh.conf` — <reason> ``
+       ONLY on devices where daemon enablement changes.
+     - NEVER mix root `frr.conf`/`daemons`/`vtysh.conf` with `<slug>/...`, and
+       NEVER combine multiple routers inside one `frr.conf`.
+2. `## Daemons`: which stay enabled (per device role when multi-device). Every
+   daemon beyond the pack's minimum gets a one-line justification.
 3. `## Blocks`: enumerate what stage 04 will emit, in declaration order. One
-   item per block, no FRR commands or syntax. Stage 04 does not read
-   `brief.json`, so every identity value from `brief.json` (hostname, local AS,
-   router-id, peer address, peer AS, exact prefixes and match rules, interfaces,
-   areas, NET, key-chain names, VRFs) must appear verbatim here.
+   item per block, no FRR commands or syntax.
+   - When multi-device (`len(managed) >= 2`), group the planned blocks per
+     managed device using **exact** `### <slug>/frr.conf` subheadings — one per
+     `<slug>` listed in `## Files touched` (optional shared intro notes before
+     the first `###` are allowed; do not create `### <slug>/daemons` or
+     `### <slug>/vtysh.conf`).
+   - Stage 04 does not read `brief.json`, so every identity value from
+     `brief.json` — including BOTH `known_facts` and `assumptions` (hostname,
+     local AS, router-id, every peer's bare IP address, local loopback/interface
+     IP addresses, peer AS, exact prefixes and match rules, interfaces, areas,
+     NET, key-chain names, VRFs) — must appear verbatim here for each device
+     that uses it. Never list a BGP/BFD peer by device label alone without its
+     exact bare peer IP address.
 4. `## Security posture`: walk `doctrine.md` item by item. Declare each as met,
-   not applicable with a reason, or a regression. If any item is a regression,
-   include a `SECURITY WARNING` banner here.
+   not applicable with a reason, or a regression. Include a `SECURITY WARNING`
+   banner ONLY when at least one item is an actual regression (do not write a
+   standalone `Security Regression:` heading when there are no regressions).
 5. `## Performance posture`: every timer, limit, or threshold gets a numeric
    value and its expected effect.
-6. `## Rollback`: differentiated by artifact. `frr.conf` only: restore the file
-   and hot reload, no restart. `daemons` or `vtysh.conf`: restore and restart
-   the daemon, which drops every session or adjacency on it. Flag the second as
-   high impact here, not only at delivery.
+6. `## Rollback`: differentiated by artifact. `frr.conf` (or `<slug>/frr.conf`)
+   only: restore the file and hot reload, no restart. `daemons` or `vtysh.conf`:
+   restore and restart the daemon, which drops every session or adjacency on it.
+   Flag the second as high impact here, not only at delivery.
 7. `## Version notes`: each version-gated feature the plan uses, with the
    evidence that confirms it, or `ASSUMPTION: FRR version unknown` when
    evidence is degraded or version is unknown.
-8. Canonical shape (`example.md`): line 1 is only the bare filename from the
-   `examples/` title list (no `/` or `..`), or `none` if nothing fits; line 2
-   is `why: <one-line justification>`.
+8. Canonical shape (`example.md`, separate artifact — never inside `plan.md`):
+   line 1 is only the bare filename from the `examples/` title list (no `/` or
+   `..`), or `none` if nothing fits; line 2 is `why: <one-line justification>`.
 9. On a resume pass (`revise`), update the previous `plan.md` and `example.md`
    to apply the user's feedback while preserving unchanged decisions. Save to
    the stage folder.
@@ -73,6 +104,8 @@ in `examples/` matches stops the run at resume and lists the valid names.
 | Check | Pass Condition |
 |-------|---------------|
 | Exact headings | `plan.md` has the exact seven English `##` headings in order |
+| Parseable files touched | `## Files touched` lists only `04-render` FRR artifacts as `` - `<path>` — <reason> `` bullets (no `README.md`), matching `managed: true` devices 1-to-1 with `[a-z0-9-]` slugs |
+| Multi-device blocks | In multi-device mode, `## Blocks` carries exactly one `### <slug>/frr.conf` subheading per device listed in `## Files touched` |
 | Identity preservation | Every identity value from `brief.json` appears verbatim in `## Blocks` |
 | Doctrine coverage | Every item in `doctrine.md` has a verdict, none skipped |
 | No syntax | No FRR command appears anywhere in `plan.md` |

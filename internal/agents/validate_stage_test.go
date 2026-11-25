@@ -155,8 +155,8 @@ func TestRunStaticValidationCleanConfig(t *testing.T) {
 
 func TestStaticRulePerDaemonFile(t *testing.T) {
 	findings := RunStaticValidation(map[string]string{
-		"frr.conf":  "frr defaults traditional\nhostname R1\n",
-		"bgpd.conf": "router bgp 65100\nexit\n",
+		"frr.conf":   "frr defaults traditional\nhostname R1\n",
+		"bgpd.conf":  "router bgp 65100\nexit\n",
 		"ospfd.conf": "router ospf\nexit\n",
 	})
 	assertHasRule(t, findings, RuleStaticPerDaemonFile, "bgpd.conf")
@@ -680,5 +680,248 @@ func assertNoRule(t *testing.T, findings []validate.Finding, rule string) {
 		if f.Rule == rule {
 			t.Fatalf("regra inesperada %q encontrada: %#v", rule, f)
 		}
+	}
+}
+
+func TestStaticGeneralFRRStructuralChecks(t *testing.T) {
+	cases := []struct {
+		name     string
+		cfg      string
+		wantSub  string
+		wantPass bool
+	}{
+		{
+			name:    "duplicata de router bgp na mesma VRF (default)",
+			cfg:     "frr defaults traditional\nhostname r1\n!\nrouter bgp 65001\n bgp router-id 10.0.0.1\nexit\n!\nrouter bgp 65001\n bgp router-id 10.0.0.2\nexit\n",
+			wantSub: "bloco 'router bgp' duplicado",
+		},
+		{
+			name:     "router bgp em VRFs distintas é permitido",
+			cfg:      "frr defaults traditional\nhostname r1\nvrf RED\nexit-vrf\n!\nrouter bgp 65001\n bgp router-id 10.0.0.1\nexit\n!\nrouter bgp 65001 vrf RED\n bgp router-id 10.0.0.2\nexit\n",
+			wantPass: true,
+		},
+		{
+			name:    "address-family duplicada no mesmo router bgp",
+			cfg:     "frr defaults traditional\nhostname r1\nrouter bgp 65001\n bgp router-id 10.0.0.1\n address-family ipv4 unicast\n exit-address-family\n address-family ipv4 unicast\n exit-address-family\nexit\n",
+			wantSub: "bloco 'address-family ipv4 unicast' duplicado",
+		},
+		{
+			name:    "description solta em router bgp",
+			cfg:     "frr defaults traditional\nhostname r1\nrouter bgp 65001\n description invalida\nexit\n",
+			wantSub: "'description' solto",
+		},
+		{
+			name:    "network fora de address-family",
+			cfg:     "frr defaults traditional\nhostname r1\nrouter bgp 65001\n bgp router-id 10.0.0.1\n network 10.1.0.0/24\nexit\n",
+			wantSub: "fora de 'address-family'",
+		},
+		{
+			name:    "neighbor route-reflector-client fora de address-family",
+			cfg:     "frr defaults traditional\nhostname rr\nrouter bgp 65001\n bgp router-id 10.0.0.1\n neighbor 10.0.0.2 remote-as 65001\n neighbor 10.0.0.2 route-reflector-client\nexit\n",
+			wantSub: "deve ficar dentro de 'address-family",
+		},
+		{
+			name:    "neighbor remote-as dentro de address-family",
+			cfg:     "frr defaults traditional\nhostname leaf1\nrouter bgp 65001\n bgp router-id 10.255.0.11\n address-family ipv4 unicast\n  neighbor 10.255.0.1 remote-as 65001\n  neighbor 10.255.0.1 activate\n exit-address-family\nexit\n",
+			wantSub: "deve ficar no nível global de 'router bgp', ANTES de 'address-family ipv4 unicast'",
+		},
+		{
+			name:    "neighbor configurado antes de remote-as ou peer-group",
+			cfg:     "frr defaults traditional\nhostname rr\nrouter bgp 65001\n bgp router-id 10.0.0.1\n neighbor 10.0.0.2 update-source lo\n neighbor 10.0.0.2 remote-as 65001\nexit\n",
+			wantSub: "antes de declarar 'neighbor 10.0.0.2 remote-as",
+		},
+		{
+			name:     "neighbor com peer-group declarado antes de update-source é permitido",
+			cfg:      "frr defaults traditional\nhostname rr\nrouter bgp 65001\n bgp router-id 10.0.0.1\n neighbor CLIENTS peer-group\n neighbor CLIENTS remote-as 65001\n neighbor 10.0.0.2 peer-group CLIENTS\n neighbor 10.0.0.2 update-source lo\nexit\n",
+			wantPass: true,
+		},
+		{
+			name:    "neighbor com hostname em remote-as é rejeitado",
+			cfg:     "frr defaults traditional\nhostname rr1\nrouter bgp 65001\n bgp router-id 1.1.1.1\n neighbor rr2 remote-as 65001\nexit\n",
+			wantSub: "não é um endereço IPv4/IPv6 válido nem um peer-group declarado",
+		},
+		{
+			name:    "neighbor com CIDR com barra em remote-as é rejeitado",
+			cfg:     "frr defaults traditional\nhostname rr1\nrouter bgp 65001\n bgp router-id 1.1.1.1\n neighbor 198.51.100.1/30 remote-as 64500\nexit\n",
+			wantSub: "não é um endereço IPv4/IPv6 válido nem um peer-group declarado",
+		},
+		{
+			name:    "neighbor com hostname em peer-group <GROUP> é rejeitado",
+			cfg:     "frr defaults traditional\nhostname rr1\nrouter bgp 65001\n bgp router-id 1.1.1.1\n neighbor CLIENTS peer-group\n neighbor leaf1 peer-group CLIENTS\nexit\n",
+			wantSub: "deve ser um endereço IPv4/IPv6 válido",
+		},
+		{
+			name:     "BGP unnumbered com interface remote-as é permitido",
+			cfg:      "frr defaults traditional\nhostname leaf1\nrouter bgp 65001\n bgp router-id 10.0.0.1\n neighbor eth0 interface remote-as external\nexit\n",
+			wantPass: true,
+		},
+		{
+			name:    "neighbor remote-as encadeado com description na mesma linha é rejeitado",
+			cfg:     "frr defaults traditional\nhostname rr1\nrouter bgp 65001\n bgp router-id 10.0.0.1\n neighbor 10.0.0.2 remote-as 65001 description iBGP Peer RR2\nexit\n",
+			wantSub: "não aceita argumentos extras na mesma linha",
+		},
+		{
+			name:    "neighbor peer-group encadeado com description na mesma linha é rejeitado",
+			cfg:     "frr defaults traditional\nhostname rr1\nrouter bgp 65001\n bgp router-id 10.0.0.1\n neighbor CLIENTS peer-group\n neighbor 10.0.1.1 peer-group CLIENTS description Leaf1\nexit\n",
+			wantSub: "não aceita argumentos extras na mesma linha",
+		},
+		{
+			name:    "neighbor activate encadeado com route-reflector-client na mesma linha é rejeitado",
+			cfg:     "frr defaults traditional\nhostname rr1\nrouter bgp 65001\n bgp router-id 10.0.0.1\n neighbor 10.0.1.1 remote-as 65001\n address-family ipv4 unicast\n  neighbor 10.0.1.1 activate route-reflector-client\n exit-address-family\nexit\n",
+			wantSub: "não aceita argumentos extras na mesma linha",
+		},
+		{
+			name:    "neighbor update-source encadeado com bfd na mesma linha é rejeitado",
+			cfg:     "frr defaults traditional\nhostname rr1\nrouter bgp 65001\n bgp router-id 10.0.0.1\n neighbor 10.0.0.2 remote-as 65001\n neighbor 10.0.0.2 update-source lo bfd\nexit\n",
+			wantSub: "não aceita argumentos extras na mesma linha",
+		},
+		{
+			name:     "neighbor remote-as e description em linhas separadas são aceitos",
+			cfg:      "frr defaults traditional\nhostname rr1\nrouter bgp 65001\n bgp router-id 10.0.0.1\n neighbor 10.0.0.2 remote-as 65001\n neighbor 10.0.0.2 description iBGP Peer RR2\n neighbor 10.0.0.2 update-source lo\n address-family ipv4 unicast\n  neighbor 10.0.0.2 activate\n  neighbor 10.0.0.2 route-reflector-client\n exit-address-family\nexit\n",
+			wantPass: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			findings := RunStaticValidation(map[string]string{"frr.conf": tc.cfg})
+			if tc.wantPass {
+				assertNoRule(t, findings, RuleStaticConsistency)
+				return
+			}
+			matched := false
+			for _, f := range findings {
+				if f.Rule == RuleStaticConsistency && strings.Contains(f.Message, tc.wantSub) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				t.Fatalf("esperava %s contendo %q, obteve %#v", RuleStaticConsistency, tc.wantSub, findings)
+			}
+		})
+	}
+}
+
+func TestRunValidateStageMultiDevice(t *testing.T) {
+	run := NewRunStore(filepath.Join(t.TempDir(), "runs", "builder"))
+	err := run.ReplaceStageArtifacts(StageRender, map[string][]byte{
+		"rr/frr.conf": []byte("frr defaults traditional\nhostname rr\nservice integrated-vtysh-config\n!\nrouter bgp 65001\n bgp router-id 10.0.0.1\n neighbor 10.0.0.2 remote-as 65001\n address-family ipv4 unicast\n  neighbor 10.0.0.2 activate\n  neighbor 10.0.0.2 route-reflector-client\n exit-address-family\nexit\n!\n"),
+		"c1/frr.conf": []byte("frr defaults traditional\nhostname c1\nservice integrated-vtysh-config\n!\nrouter bgp 65001\n bgp router-id 10.0.0.2\n neighbor 10.0.0.1 remote-as 65001\n address-family ipv4 unicast\n  neighbor 10.0.0.1 activate\n exit-address-family\nexit\n!\n"),
+	})
+	if err != nil {
+		t.Fatalf("ReplaceStageArtifacts: %v", err)
+	}
+
+	var validatedHosts []string
+	outcome, err := RunValidateStage(context.Background(), run, ValidateOptions{
+		DaemonValidator: func(_ context.Context, cfg string, opts validate.Options) (*validate.Report, error) {
+			switch {
+			case strings.Contains(cfg, "hostname c1"):
+				validatedHosts = append(validatedHosts, "c1")
+				return &validate.Report{
+					Mode: validate.ModeDaemon,
+					Findings: []validate.Finding{{
+						Severity: validate.SeverityError,
+						Daemon:   "bgpd",
+						Line:     7,
+						Rule:     "daemon.bgpd",
+						Message:  "simulated error on c1",
+					}},
+				}, nil
+			case strings.Contains(cfg, "hostname rr"):
+				validatedHosts = append(validatedHosts, "rr")
+				return &validate.Report{Mode: validate.ModeDaemon}, nil
+			default:
+				return nil, fmt.Errorf("unexpected config")
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunValidateStage multi-device: %v", err)
+	}
+	if !slices.Equal(validatedHosts, []string{"c1", "rr"}) {
+		t.Errorf("validatedHosts = %v, want [c1 rr]", validatedHosts)
+	}
+	if outcome.Report.Pass {
+		t.Fatalf("esperava Pass=false quando c1/frr.conf falhou no daemon")
+	}
+	assertHasRule(t, outcome.Report.Findings, "daemon.bgpd", "c1/frr.conf")
+}
+
+func TestCombineValidationFindingsSuppressesCascadingPeerErrors(t *testing.T) {
+	staticFindings := RunStaticValidation(map[string]string{
+		"rr1/frr.conf": strings.Join([]string{
+			"frr defaults traditional",
+			"hostname rr1",
+			"router bgp 65001",
+			" bgp router-id 10.0.0.1",
+			" neighbor 198.51.100.1 remote-as 64500 description Peer A",
+			" address-family ipv4 unicast",
+			"  neighbor 198.51.100.1 activate",
+			" exit-address-family",
+			"exit",
+		}, "\n") + "\n",
+	})
+
+	daemonFindings := []validate.Finding{
+		{
+			Severity: validate.SeverityError,
+			File:     "rr1/frr.conf",
+			Line:     5,
+			Daemon:   "vtysh",
+			Rule:     validate.RuleSyntax,
+			Message:  "Unknown command[28]:  neighbor 198.51.100.1 remote-as 64500 description Peer A",
+		},
+		{
+			Severity: validate.SeverityError,
+			File:     "rr1/frr.conf",
+			Line:     7,
+			Daemon:   "bgpd",
+			Rule:     validate.RuleDaemonReject,
+			Message:  "% Specify remote-as or peer-group commands first (neighbor 198.51.100.1 activate)",
+		},
+		{
+			// Peer diferente que realmente não tem declaração deve ser preservado.
+			Severity: validate.SeverityError,
+			File:     "rr1/frr.conf",
+			Line:     8,
+			Daemon:   "bgpd",
+			Rule:     validate.RuleDaemonReject,
+			Message:  "% Specify remote-as or peer-group commands first (neighbor 10.0.0.99 activate)",
+		},
+		{
+			// Mesmo IP em outro arquivo sem falha de declaração deve ser preservado.
+			Severity: validate.SeverityError,
+			File:     "rr2/frr.conf",
+			Line:     8,
+			Daemon:   "bgpd",
+			Rule:     validate.RuleDaemonReject,
+			Message:  "% Specify remote-as or peer-group commands first (neighbor 198.51.100.1 activate)",
+		},
+	}
+
+	combined := CombineValidationFindings(staticFindings, daemonFindings)
+
+	assertHasRule(t, combined, RuleStaticConsistency, "rr1/frr.conf")
+	assertHasRule(t, combined, validate.RuleSyntax, "rr1/frr.conf")
+
+	var preservedOtherPeer, preservedOtherFile bool
+	for _, f := range combined {
+		if f.Rule == validate.RuleDaemonReject && f.File == "rr1/frr.conf" && strings.Contains(f.Message, "198.51.100.1") {
+			t.Errorf("erro em cascata do bgpd para 198.51.100.1 em rr1/frr.conf deveria ter sido suprimido: %+v", f)
+		}
+		if f.Rule == validate.RuleDaemonReject && f.File == "rr1/frr.conf" && strings.Contains(f.Message, "10.0.0.99") {
+			preservedOtherPeer = true
+		}
+		if f.Rule == validate.RuleDaemonReject && f.File == "rr2/frr.conf" && strings.Contains(f.Message, "198.51.100.1") {
+			preservedOtherFile = true
+		}
+	}
+	if !preservedOtherPeer {
+		t.Errorf("erro legítimo de peer sem remote-as em rr1/frr.conf não foi preservado: %#v", combined)
+	}
+	if !preservedOtherFile {
+		t.Errorf("erro legítimo em rr2/frr.conf não foi preservado: %#v", combined)
 	}
 }

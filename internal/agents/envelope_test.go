@@ -164,23 +164,15 @@ func TestNewResponsesLLMCallerNoToolsAndContextCancel(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&seenBody); err != nil {
 			t.Errorf("decode request: %v", err)
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"id": "resp_1",
-			"object": "response",
-			"status": "completed",
-			"model": "test-model",
-			"output": [
-				{
-					"id": "msg_1",
-					"type": "message",
-					"status": "completed",
-					"role": "assistant",
-					"content": [{"type": "output_text", "text": "<artifact path=\"review.md\">\nok\n</artifact>"}]
-				}
-			],
-			"usage": {"input_tokens": 420, "output_tokens": 80, "total_tokens": 500}
-		}`))
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(
+			"event: response.created\n" +
+				"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"test-model\",\"output\":[]}}\n\n" +
+				"event: response.output_text.delta\n" +
+				"data: {\"type\":\"response.output_text.delta\",\"delta\":\"<artifact path=\\\"review.md\\\">\\nok\\n</artifact>\"}\n\n" +
+				"event: response.completed\n" +
+				"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"test-model\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"<artifact path=\\\"review.md\\\">\\nok\\n</artifact>\"}]}],\"usage\":{\"input_tokens\":420,\"output_tokens\":80,\"total_tokens\":500}}}\n\n",
+		))
 	}))
 	defer srv.Close()
 
@@ -200,6 +192,12 @@ func TestNewResponsesLLMCallerNoToolsAndContextCancel(t *testing.T) {
 	if seenPath != "/v1/responses" {
 		t.Errorf("path = %q, want /v1/responses", seenPath)
 	}
+	if stream, _ := seenBody["stream"].(bool); !stream {
+		t.Errorf("stream deve ser true para evitar timeout de headers em modelos lentos, recebeu %v", seenBody["stream"])
+	}
+	if _, hasTemp := seenBody["temperature"]; hasTemp {
+		t.Errorf("temperature não deve ser forçada (ex.: 0 causa loop em modelos reasoning), recebeu %v", seenBody["temperature"])
+	}
 	if tools, exists := seenBody["tools"]; exists && tools != nil {
 		t.Errorf("tools deve estar ausente/nil em Stages LLM, recebeu %v", tools)
 	}
@@ -216,4 +214,141 @@ func TestNewResponsesLLMCallerNoToolsAndContextCancel(t *testing.T) {
 	if _, err := caller(cancelCtx, []StageMessage{{Role: "user", Content: "x"}}); !errors.Is(err, context.Canceled) {
 		t.Errorf("canceled ctx err = %v, want context.Canceled", err)
 	}
+}
+
+func TestNewResponsesLLMCallerNoSDKRetryAndStreamErrors(t *testing.T) {
+	t.Run("não repete HTTP 500 silenciosamente", func(t *testing.T) {
+		hits := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			http.Error(w, `{"error":{"message":"overloaded"}}`, http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		client := openai.NewClient(option.WithBaseURL(srv.URL+"/v1"), option.WithAPIKey("test-key"))
+		caller := NewResponsesLLMCaller(client, "test-model")
+		if _, err := caller(context.Background(), []StageMessage{{Role: "user", Content: "hi"}}); err == nil {
+			t.Fatal("esperava erro em HTTP 500")
+		}
+		if hits != 1 {
+			t.Fatalf("hits = %d, want 1 (WithMaxRetries(0) deve evitar retries silenciosos)", hits)
+		}
+	})
+
+	t.Run("propaga evento response.failed", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(
+				"event: response.failed\n" +
+					"data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"context exceeded\"}}}\n\n",
+			))
+		}))
+		defer srv.Close()
+
+		client := openai.NewClient(option.WithBaseURL(srv.URL+"/v1"), option.WithAPIKey("test-key"))
+		caller := NewResponsesLLMCaller(client, "test-model")
+		_, err := caller(context.Background(), []StageMessage{{Role: "user", Content: "hi"}})
+		if err == nil || !strings.Contains(err.Error(), "context exceeded") {
+			t.Fatalf("esperava erro contendo 'context exceeded', recebeu %v", err)
+		}
+	})
+}
+
+func TestParseDeviceArtifactEnvelope(t *testing.T) {
+	t.Run("aceita nomes nus exatos em single-device e multi-device", func(t *testing.T) {
+		target := DeviceRenderTarget{Slug: "rr1", Files: []string{"frr.conf", "daemons"}}
+		raw := "<artifact path=\"frr.conf\">\nhostname rr1\n</artifact>\n<artifact path=\"daemons\">\nzebra=yes\nbgpd=yes\n</artifact>"
+		got, normOwn, err := ParseDeviceArtifactEnvelope(raw, target)
+		if err != nil {
+			t.Fatalf("ParseDeviceArtifactEnvelope: %v", err)
+		}
+		if normOwn {
+			t.Errorf("normalizedOwnSlug = true, want false")
+		}
+		if len(got) != 2 || got["frr.conf"] != "hostname rr1" || got["daemons"] != "zebra=yes\nbgpd=yes" {
+			t.Errorf("got = %#v", got)
+		}
+	})
+
+	t.Run("tolerância cirúrgica normaliza <own-slug>/<base> para <base>", func(t *testing.T) {
+		target := DeviceRenderTarget{Slug: "leaf2", Files: []string{"frr.conf"}}
+		raw := "<artifact path=\"leaf2/frr.conf\">\nhostname leaf2\n</artifact>"
+		got, normOwn, err := ParseDeviceArtifactEnvelope(raw, target)
+		if err != nil {
+			t.Fatalf("ParseDeviceArtifactEnvelope own-slug: %v", err)
+		}
+		if !normOwn {
+			t.Errorf("normalizedOwnSlug = false, want true")
+		}
+		if got["frr.conf"] != "hostname leaf2" {
+			t.Errorf("got = %#v", got)
+		}
+	})
+
+	t.Run("rejeita outro slug, maiúsculas no slug, single-device com subdir, README.md, extras e cercas", func(t *testing.T) {
+		multiTarget := DeviceRenderTarget{Slug: "rr1", Files: []string{"frr.conf"}}
+		singleTarget := DeviceRenderTarget{Slug: "", Files: []string{"frr.conf"}}
+
+		cases := []struct {
+			name   string
+			target DeviceRenderTarget
+			raw    string
+		}{
+			{"outro slug", multiTarget, "<artifact path=\"rr2/frr.conf\">\nhostname rr2\n</artifact>"},
+			{"slug maiúsculo", multiTarget, "<artifact path=\"RR1/frr.conf\">\nhostname rr1\n</artifact>"},
+			{"single com subdir", singleTarget, "<artifact path=\"r1/frr.conf\">\nhostname r1\n</artifact>"},
+			{"README.md extra", multiTarget, "<artifact path=\"frr.conf\">\nhostname rr1\n</artifact>\n<artifact path=\"README.md\">\n# Guia\n</artifact>"},
+			{"daemons não planejado", multiTarget, "<artifact path=\"frr.conf\">\nhostname rr1\n</artifact>\n<artifact path=\"daemons\">\nbgpd=yes\n</artifact>"},
+			{"daemons faltando", DeviceRenderTarget{Slug: "rr1", Files: []string{"frr.conf", "daemons"}}, "<artifact path=\"frr.conf\">\nhostname rr1\n</artifact>"},
+			{"cerca markdown", multiTarget, "<artifact path=\"frr.conf\">\n```conf\nhostname rr1\n```\n</artifact>"},
+			{"tag não fechada", multiTarget, "<artifact path=\"frr.conf\">\nhostname rr1"},
+			{"duplicado com own-slug", multiTarget, "<artifact path=\"frr.conf\">\na\n</artifact>\n<artifact path=\"rr1/frr.conf\">\nb\n</artifact>"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, _, err := ParseDeviceArtifactEnvelope(tc.raw, tc.target); !errors.Is(err, ErrEnvelopeParse) {
+					t.Errorf("ParseDeviceArtifactEnvelope(%s) err = %v, want ErrEnvelopeParse", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("remove cerca externa ```markdown redundante em artefatos Markdown", func(t *testing.T) {
+		planPolicy := ClassifyStageOutputs(Stage{
+			Name: StagePlan,
+			Outputs: []OutputSpec{
+				{Location: "plan.md", Format: "Markdown"},
+				{Location: "example.md", Format: "Single filename"},
+			},
+		})
+		raw := "<artifact path=\"plan.md\">\n```markdown\n## Files touched\n- `frr.conf` — ok\n```\n</artifact>\n<artifact path=\"example.md\">\nebgp-peer.md\nwhy: test\n</artifact>"
+		got, err := ParseArtifactEnvelope(raw, planPolicy)
+		if err != nil {
+			t.Fatalf("ParseArtifactEnvelope wrapped plan.md: %v", err)
+		}
+		if got["plan.md"] != "## Files touched\n- `frr.conf` — ok" {
+			t.Errorf("plan.md = %q, want unwrapped markdown", got["plan.md"])
+		}
+	})
+
+	t.Run("rejeita subdiretório em ParseArtifactEnvelope e lista permitidos", func(t *testing.T) {
+		reviewPolicy := ClassifyStageOutputs(Stage{
+			Name: StageReview,
+			Outputs: []OutputSpec{
+				{Location: "review.md", Format: "Markdown"},
+				{Location: "README.md", Format: "Markdown"},
+			},
+		})
+		if _, err := ParseArtifactEnvelope("<artifact path=\"r1/review.md\">\nok\n</artifact>\n<artifact path=\"README.md\">\nok\n</artifact>", reviewPolicy); !errors.Is(err, ErrEnvelopeParse) {
+			t.Errorf("subdir err = %v, want ErrEnvelopeParse", err)
+		}
+		_, err := ParseArtifactEnvelope("<artifact path=\"review.md\">\nok\n</artifact>\n<artifact path=\"frr.conf\">\nx\n</artifact>", reviewPolicy)
+		if !errors.Is(err, ErrEnvelopeParse) || !strings.Contains(err.Error(), "permitidos neste estágio: README.md, review.md") {
+			t.Errorf("erro deveria listar permitidos: %v", err)
+		}
+		prompt := FormatCorrectionPrompt(err, nil, reviewPolicy)
+		if !strings.Contains(prompt, "Do NOT emit any artifact outside this stage's allowed list") {
+			t.Errorf("prompt de correção sem instrução de exclusividade: %s", prompt)
+		}
+	})
 }

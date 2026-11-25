@@ -5,9 +5,20 @@ This is the canonical home for these rules; no stage restates them.
 
 ## What This Agent Produces
 
-An integrated `frr.conf`, always the single authoritative configuration. Plus
-`daemons` and `vtysh.conf`, only when daemon enablement changes. Never
-per-daemon files such as `bgpd.conf`.
+Outputs are split strictly by stage:
+
+- **Stage `04-render`** produces ONLY FRR configuration files:
+  - Single managed FRR device: an integrated `frr.conf` at root, plus `daemons` and
+    `vtysh.conf` only when daemon enablement changes.
+  - Multi-device topology (2+ managed FRR routers): one integrated `<slug>/frr.conf`
+    per managed FRR device (lowercase `[a-z0-9-]` slug), plus `<slug>/daemons` and
+    `<slug>/vtysh.conf` only on devices where daemon enablement changes. Never combine
+    multiple routers into one `frr.conf` and never emit per-daemon files such as
+    `bgpd.conf` or `ospfd.conf`.
+  - Stage `04-render` NEVER emits `README.md`, `plan.md`, or `review.md`.
+- **Stage `06-review`** produces ONLY `review.md` (delivered in the conversation, never
+  written to the Workspace) and `README.md` at delivery root (explaining the generated
+  configuration files and how to install, validate, apply, verify, and roll back them).
 
 ## Execution Boundary
 
@@ -63,6 +74,6 @@ language, no filler.
 Emit `ASSUMPTIONS:` and `RISKS:` blocks whenever they are non-empty.
 
 Answer in the language the user wrote in, including human-facing stage
-artifacts (`questions.md`, prose of `plan.md` under its English headings, and
-`review.md`). Config artifacts (`frr.conf`, `daemons`, `vtysh.conf`) and their
-`!` comments stay in English regardless.
+artifacts (`questions.md`, prose of `plan.md` under its English headings,
+`review.md`, and `README.md`). Config artifacts (`frr.conf`, `daemons`,
+`vtysh.conf`) and their `!` comments stay in English regardless.

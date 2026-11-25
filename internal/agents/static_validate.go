@@ -64,8 +64,10 @@ var knownDaemonToggleKeys = map[string]bool{
 }
 
 // RunStaticValidation executa o catálogo fechado de 9 regras estáticas
-// determinísticas sobre todos os artefatos de 04-render/. A entrada é um mapa
-// filename -> conteúdo (finais de linha normalizados internamente para LF).
+// determinísticas sobre todos os artefatos de 04-render/ (suportando tanto o
+// layout de dispositivo único `frr.conf` quanto o layout multi-dispositivo
+// `<device>/frr.conf`). A entrada é um mapa path -> conteúdo (finais de linha
+// normalizados internamente para LF).
 func RunStaticValidation(artifacts map[string]string) []validate.Finding {
 	findings := []validate.Finding{}
 
@@ -75,39 +77,111 @@ func RunStaticValidation(artifacts map[string]string) []validate.Finding {
 	}
 	slices.Sort(names)
 
-	// Regra 1: static.per_daemon_file
+	type deviceBundle struct {
+		frrPath     string
+		frrContent  string
+		hasFRR      bool
+		daemonsPath string
+		daemonsBody string
+		hasDaemons  bool
+		vtyshPath   string
+		vtyshBody   string
+		hasVtysh    bool
+	}
+
+	bundles := make(map[string]*deviceBundle)
+	hasRoot := false
+	hasSubdir := false
+
+	// Regra 1: static.per_daemon_file + validação de caminho
 	for _, name := range names {
-		if !allowedRenderArtifacts[name] {
+		devDir, base, err := splitArtifactPath(name)
+		if err != nil || !allowedRenderArtifacts[base] {
 			findings = append(findings, validate.Finding{
 				Severity: validate.SeverityError,
 				File:     name,
 				Rule:     RuleStaticPerDaemonFile,
-				Message:  fmt.Sprintf("arquivo %q não permitido: use apenas configuração integrada (frr.conf, e opcionalmente daemons e vtysh.conf)", name),
+				Message:  fmt.Sprintf("arquivo %q não permitido: use apenas configuração integrada (frr.conf ou <device>/frr.conf, e opcionalmente daemons e vtysh.conf)", name),
 			})
+			continue
+		}
+		if devDir == "" {
+			hasRoot = true
+		} else {
+			hasSubdir = true
+		}
+		b := bundles[devDir]
+		if b == nil {
+			b = &deviceBundle{}
+			bundles[devDir] = b
+		}
+		switch base {
+		case "frr.conf":
+			b.frrPath = name
+			b.frrContent = artifacts[name]
+			b.hasFRR = true
+		case "daemons":
+			b.daemonsPath = name
+			b.daemonsBody = artifacts[name]
+			b.hasDaemons = true
+		case "vtysh.conf":
+			b.vtyshPath = name
+			b.vtyshBody = artifacts[name]
+			b.hasVtysh = true
 		}
 	}
 
-	frrContent, hasFRR := artifacts["frr.conf"]
-	var requiredDaemons map[string]bool
-	if !hasFRR || strings.TrimSpace(frrContent) == "" {
+	if hasRoot && hasSubdir {
+		findings = append(findings, validate.Finding{
+			Severity: validate.SeverityError,
+			File:     "frr.conf",
+			Rule:     RuleStaticConsistency,
+			Message:  "layout misto inválido em 04-render/: não misture arquivos na raiz com subdiretórios <device>/",
+		})
+	}
+
+	if len(bundles) == 0 {
 		findings = append(findings, validate.Finding{
 			Severity: validate.SeverityError,
 			File:     "frr.conf",
 			Rule:     RuleStaticConsistency,
 			Message:  "artefato obrigatório frr.conf ausente ou vazio em 04-render/",
 		})
-	} else {
-		frrFindings, reqDaemons := validateFRRConfStatic(normalizeLF(frrContent))
-		findings = append(findings, frrFindings...)
-		requiredDaemons = reqDaemons
+		return findings
 	}
 
-	if daemonsContent, ok := artifacts["daemons"]; ok {
-		findings = append(findings, validateDaemonsFile(normalizeLF(daemonsContent), requiredDaemons)...)
+	devKeys := make([]string, 0, len(bundles))
+	for dev := range bundles {
+		devKeys = append(devKeys, dev)
 	}
+	slices.Sort(devKeys)
 
-	if vtyshContent, ok := artifacts["vtysh.conf"]; ok {
-		findings = append(findings, validateVtyshConf(normalizeLF(vtyshContent))...)
+	for _, dev := range devKeys {
+		b := bundles[dev]
+		expectedFRR := "frr.conf"
+		if dev != "" {
+			expectedFRR = dev + "/frr.conf"
+		}
+		var requiredDaemons map[string]bool
+		if !b.hasFRR || strings.TrimSpace(b.frrContent) == "" {
+			findings = append(findings, validate.Finding{
+				Severity: validate.SeverityError,
+				File:     expectedFRR,
+				Rule:     RuleStaticConsistency,
+				Message:  fmt.Sprintf("artefato obrigatório %s ausente ou vazio em 04-render/", expectedFRR),
+			})
+		} else {
+			frrFindings, reqDaemons := validateFRRConfStatic(b.frrPath, normalizeLF(b.frrContent))
+			findings = append(findings, frrFindings...)
+			requiredDaemons = reqDaemons
+		}
+
+		if b.hasDaemons {
+			findings = append(findings, validateDaemonsFile(b.daemonsPath, normalizeLF(b.daemonsBody), requiredDaemons)...)
+		}
+		if b.hasVtysh {
+			findings = append(findings, validateVtyshConf(b.vtyshPath, normalizeLF(b.vtyshBody))...)
+		}
 	}
 
 	return findings
@@ -125,17 +199,25 @@ type objRef struct {
 }
 
 type bgpBlockInfo struct {
-	id         int
-	asn        uint64
-	vrf        string
-	line       int
-	remoteAS   map[string]string // peer -> remote-as
-	remoteLine map[string]int
+	id            int
+	asn           uint64
+	vrf           string
+	line          int
+	remoteAS      map[string]string // peer -> remote-as
+	remoteLine    map[string]int
+	declaredPeers map[string]bool // peer ou peer-group já declarado com remote-as ou peer-group
+	seenAF        map[string]int  // address-family key -> first line
 }
 
-func validateFRRConfStatic(content string) ([]validate.Finding, map[string]bool) {
+func validateFRRConfStatic(fileName, content string) ([]validate.Finding, map[string]bool) {
+	if fileName == "" {
+		fileName = "frr.conf"
+	}
 	findings := []validate.Finding{}
 	requiredDaemons := make(map[string]bool)
+	cErr := func(line int, msg string) validate.Finding {
+		return consistencyErrorFile(fileName, line, msg)
+	}
 
 	decls := make(map[objKey]int)
 	var refs []objRef
@@ -169,6 +251,8 @@ func validateFRRConfStatic(content string) ([]validate.Finding, map[string]bool)
 
 	// Estado para static.consistency.
 	bgpByVRF := make(map[string]bgpBlockInfo)
+	ospfByVRF := make(map[string]int)
+	ospf6ByVRF := make(map[string]int)
 	ifSeen := make(map[string]struct {
 		vrf  string
 		line int
@@ -177,15 +261,15 @@ func validateFRRConfStatic(content string) ([]validate.Finding, map[string]bool)
 		iface string
 		line  int
 	})
-	isisRouters := make(map[string]bool) // key: vrf + "\x00" + tag
+	isisRouters := make(map[string]int) // key: vrf + "\x00" + tag -> first line
 	type isisIfRef struct {
 		vrf  string
 		tag  string
 		line int
 	}
 	var isisIfRefs []isisIfRef
-	ospfIfAreaByVRF := make(map[string]int)     // vrf -> first line of `ip ospf area`
-	ospfNetworkByVRF := make(map[string][]int)  // vrf -> lines of `network ... area`
+	ospfIfAreaByVRF := make(map[string]int)    // vrf -> first line of `ip ospf area`
+	ospfNetworkByVRF := make(map[string][]int) // vrf -> lines of `network ... area`
 
 	lines := strings.Split(content, "\n")
 	for idx, rawLine := range lines {
@@ -204,7 +288,7 @@ func validateFRRConfStatic(content string) ([]validate.Finding, map[string]bool)
 		if strings.Contains(trimmed, "!") {
 			findings = append(findings, validate.Finding{
 				Severity: validate.SeverityError,
-				File:     "frr.conf",
+				File:     fileName,
 				Line:     lineNum,
 				Rule:     RuleStaticInlineComment,
 				Message:  "comentário '!' inline na mesma linha de um comando FRR; coloque o comentário '!' em linha própria acima do comando",
@@ -215,7 +299,7 @@ func validateFRRConfStatic(content string) ([]validate.Finding, map[string]bool)
 		if trimmed == "frr version" || strings.HasPrefix(trimmed, "frr version ") {
 			findings = append(findings, validate.Finding{
 				Severity: validate.SeverityError,
-				File:     "frr.conf",
+				File:     fileName,
 				Line:     lineNum,
 				Rule:     RuleStaticHeaderFRRVersion,
 				Message:  "diretiva proibida 'frr version' no cabeçalho de frr.conf",
@@ -226,7 +310,7 @@ func validateFRRConfStatic(content string) ([]validate.Finding, map[string]bool)
 		if msg := checkLiteralSecretLine(trimmed, blockKind); msg != "" {
 			findings = append(findings, validate.Finding{
 				Severity: validate.SeverityError,
-				File:     "frr.conf",
+				File:     fileName,
 				Line:     lineNum,
 				Rule:     RuleStaticLiteralSecret,
 				Message:  msg,
@@ -298,11 +382,11 @@ func validateFRRConfStatic(content string) ([]validate.Finding, map[string]bool)
 				if len(fields) >= 3 && fields[1] == "prefix-list" {
 					addDecl("ip prefix-list", fields[2], 0, lineNum)
 					if errMsg := checkPrefixListCIDR(fields, false); errMsg != "" {
-						findings = append(findings, consistencyError(lineNum, errMsg))
+						findings = append(findings, cErr(lineNum, errMsg))
 					}
 				} else if len(fields) >= 3 && fields[1] == "route" {
 					if errMsg := checkCIDRToken(fields[2], false, "ip route"); errMsg != "" {
-						findings = append(findings, consistencyError(lineNum, errMsg))
+						findings = append(findings, cErr(lineNum, errMsg))
 					}
 					if hasToken(fields[3:], "bfd") {
 						requiredDaemons["bfdd"] = true
@@ -322,13 +406,13 @@ func validateFRRConfStatic(content string) ([]validate.Finding, map[string]bool)
 				if len(fields) >= 3 && fields[1] == "prefix-list" {
 					addDecl("ipv6 prefix-list", fields[2], 0, lineNum)
 					if errMsg := checkPrefixListCIDR(fields, true); errMsg != "" {
-						findings = append(findings, consistencyError(lineNum, errMsg))
+						findings = append(findings, cErr(lineNum, errMsg))
 					}
 				} else if len(fields) >= 3 && fields[1] == "access-list" {
 					addDecl("ipv6 access-list", fields[2], 0, lineNum)
 				} else if len(fields) >= 3 && fields[1] == "route" {
 					if errMsg := checkCIDRToken(fields[2], true, "ipv6 route"); errMsg != "" {
-						findings = append(findings, consistencyError(lineNum, errMsg))
+						findings = append(findings, cErr(lineNum, errMsg))
 					}
 					if hasToken(fields[3:], "bfd") {
 						requiredDaemons["bfdd"] = true
@@ -386,10 +470,10 @@ func validateFRRConfStatic(content string) ([]validate.Finding, map[string]bool)
 					}
 					if prev, exists := ifSeen[currentIf]; exists {
 						if prev.vrf != currentVRF {
-							findings = append(findings, consistencyError(lineNum,
+							findings = append(findings, cErr(lineNum,
 								fmt.Sprintf("interface %q declarada em múltiplas VRFs (%q na linha %d e %q na linha %d)", currentIf, prev.vrf, prev.line, currentVRF, lineNum)))
 						} else {
-							findings = append(findings, consistencyError(lineNum,
+							findings = append(findings, cErr(lineNum,
 								fmt.Sprintf("bloco duplicado para interface %q (já declarada na linha %d)", currentIf, prev.line)))
 						}
 					} else {
@@ -415,23 +499,30 @@ func validateFRRConfStatic(content string) ([]validate.Finding, map[string]bool)
 						if len(fields) >= 3 {
 							parsed, ok := parseASN(fields[2])
 							if !ok {
-								findings = append(findings, consistencyError(lineNum, fmt.Sprintf("ASN inválido %q em 'router bgp'", fields[2])))
+								findings = append(findings, cErr(lineNum, fmt.Sprintf("ASN inválido %q em 'router bgp'", fields[2])))
 							} else {
 								asn = parsed
 							}
 						}
 						info := bgpBlockInfo{
-							id:         bgpBlockID,
-							asn:        asn,
-							vrf:        currentVRF,
-							line:       lineNum,
-							remoteAS:   make(map[string]string),
-							remoteLine: make(map[string]int),
+							id:            bgpBlockID,
+							asn:           asn,
+							vrf:           currentVRF,
+							line:          lineNum,
+							remoteAS:      make(map[string]string),
+							remoteLine:    make(map[string]int),
+							declaredPeers: make(map[string]bool),
+							seenAF:        make(map[string]int),
 						}
-						if prev, exists := bgpByVRF[currentVRF]; exists && asn != 0 && prev.asn != 0 && prev.asn != asn {
-							findings = append(findings, consistencyError(lineNum,
-								fmt.Sprintf("conflito de ASN em 'router bgp' na VRF %q: AS %d (linha %d) vs AS %d (linha %d)", currentVRF, prev.asn, prev.line, asn, lineNum)))
-						} else if asn != 0 {
+						if prev, exists := bgpByVRF[currentVRF]; exists {
+							if asn != 0 && prev.asn != 0 && prev.asn != asn {
+								findings = append(findings, cErr(lineNum,
+									fmt.Sprintf("conflito de ASN em 'router bgp' na VRF %q: AS %d (linha %d) vs AS %d (linha %d)", currentVRF, prev.asn, prev.line, asn, lineNum)))
+							} else {
+								findings = append(findings, cErr(lineNum,
+									fmt.Sprintf("bloco 'router bgp' duplicado na VRF %q (já declarado na linha %d); cada frr.conf configura apenas um roteador — use <device>/frr.conf separados para múltiplos roteadores", currentVRF, prev.line)))
+							}
+						} else {
 							bgpByVRF[currentVRF] = info
 						}
 						curBGP = &info
@@ -443,6 +534,12 @@ func validateFRRConfStatic(content string) ([]validate.Finding, map[string]bool)
 							currentVRF = vrf
 							addRef("vrf", vrf, 0, lineNum)
 						}
+						if prevLine, exists := ospfByVRF[currentVRF]; exists {
+							findings = append(findings, cErr(lineNum,
+								fmt.Sprintf("bloco 'router ospf' duplicado na VRF %q (já declarado na linha %d); use <device>/frr.conf separados para múltiplos roteadores", currentVRF, prevLine)))
+						} else {
+							ospfByVRF[currentVRF] = lineNum
+						}
 					case "ospf6":
 						requiredDaemons["ospf6d"] = true
 						blockKind = "router-ospf6"
@@ -450,6 +547,12 @@ func validateFRRConfStatic(content string) ([]validate.Finding, map[string]bool)
 						if vrf := tokenAfter(fields[2:], "vrf"); vrf != "" && vrf != "default" {
 							currentVRF = vrf
 							addRef("vrf", vrf, 0, lineNum)
+						}
+						if prevLine, exists := ospf6ByVRF[currentVRF]; exists {
+							findings = append(findings, cErr(lineNum,
+								fmt.Sprintf("bloco 'router ospf6' duplicado na VRF %q (já declarado na linha %d); use <device>/frr.conf separados para múltiplos roteadores", currentVRF, prevLine)))
+						} else {
+							ospf6ByVRF[currentVRF] = lineNum
 						}
 					case "isis":
 						requiredDaemons["isisd"] = true
@@ -464,7 +567,13 @@ func validateFRRConfStatic(content string) ([]validate.Finding, map[string]bool)
 							addRef("vrf", vrf, 0, lineNum)
 						}
 						if tag != "" {
-							isisRouters[currentVRF+"\x00"+tag] = true
+							key := currentVRF + "\x00" + tag
+							if prevLine, exists := isisRouters[key]; exists {
+								findings = append(findings, cErr(lineNum,
+									fmt.Sprintf("bloco 'router isis %s' duplicado na VRF %q (já declarado na linha %d); use <device>/frr.conf separados para múltiplos roteadores", tag, currentVRF, prevLine)))
+							} else {
+								isisRouters[key] = lineNum
+							}
 						}
 					case "rip":
 						requiredDaemons["ripd"] = true
@@ -520,7 +629,7 @@ func validateFRRConfStatic(content string) ([]validate.Finding, map[string]bool)
 		case "vrf":
 			if (fields[0] == "ip" || fields[0] == "ipv6") && len(fields) >= 3 && fields[1] == "route" {
 				if errMsg := checkCIDRToken(fields[2], fields[0] == "ipv6", fields[0]+" route"); errMsg != "" {
-					findings = append(findings, consistencyError(lineNum, errMsg))
+					findings = append(findings, cErr(lineNum, errMsg))
 				}
 				if hasToken(fields[3:], "bfd") {
 					requiredDaemons["bfdd"] = true
@@ -569,7 +678,7 @@ func validateFRRConfStatic(content string) ([]validate.Finding, map[string]bool)
 			if (fields[0] == "ip" || fields[0] == "ipv6") && len(fields) >= 3 && fields[1] == "address" {
 				isV6 := fields[0] == "ipv6"
 				if errMsg := checkCIDRToken(fields[2], isV6, fields[0]+" address"); errMsg != "" {
-					findings = append(findings, consistencyError(lineNum, errMsg))
+					findings = append(findings, cErr(lineNum, errMsg))
 				} else if pfx, err := netip.ParsePrefix(fields[2]); err == nil {
 					hostBits := 32
 					if isV6 {
@@ -585,7 +694,7 @@ func validateFRRConfStatic(content string) ([]validate.Finding, map[string]bool)
 							})
 						}
 						if prev, dup := ipByVRF[currentVRF][addrKey]; dup && prev.iface != currentIf {
-							findings = append(findings, consistencyError(lineNum,
+							findings = append(findings, cErr(lineNum,
 								fmt.Sprintf("endereço IP %q atribuído em duplicidade na VRF %q: interface %q (linha %d) e interface %q (linha %d)",
 									addrKey, currentVRF, prev.iface, prev.line, currentIf, lineNum)))
 						} else {
@@ -641,41 +750,88 @@ func validateFRRConfStatic(content string) ([]validate.Finding, map[string]bool)
 		case "router-bgp":
 			if len(fields) >= 2 && fields[0] == "address-family" {
 				addrFamily = fields[1]
+				afKey := strings.Join(fields[1:], " ")
+				if curBGP != nil {
+					if prevLine, exists := curBGP.seenAF[afKey]; exists {
+						findings = append(findings, cErr(lineNum,
+							fmt.Sprintf("bloco 'address-family %s' duplicado dentro de 'router bgp' (já declarado na linha %d); agrupe todos os comandos da mesma família em um único bloco", afKey, prevLine)))
+					} else {
+						curBGP.seenAF[afKey] = lineNum
+					}
+				}
 				continue
+			}
+			if fields[0] == "description" {
+				findings = append(findings, cErr(lineNum,
+					"comando 'description' solto dentro de 'router bgp' é inválido no FRR (não existe sub-modo de neighbor); escreva 'neighbor <peer> description ...'"))
 			}
 			if len(fields) >= 3 && fields[0] == "bgp" && fields[1] == "router-id" {
 				if errMsg := checkRouterID(fields[2], "bgp router-id"); errMsg != "" {
-					findings = append(findings, consistencyError(lineNum, errMsg))
+					findings = append(findings, cErr(lineNum, errMsg))
 				}
 			}
 			if fields[0] == "network" && len(fields) >= 2 {
+				if addrFamily == "" {
+					findings = append(findings, cErr(lineNum,
+						fmt.Sprintf("'network %s' fora de 'address-family' em 'router bgp'; mova para dentro de 'address-family ipv4/ipv6 unicast'", fields[1])))
+				}
 				isV6 := addrFamily == "ipv6"
 				if errMsg := checkCIDRToken(fields[1], isV6, "network"); errMsg != "" {
-					findings = append(findings, consistencyError(lineNum, errMsg))
+					findings = append(findings, cErr(lineNum, errMsg))
 				}
 			}
 			if fields[0] == "neighbor" && len(fields) >= 3 {
 				peer := fields[1]
+				isPeerDecl := false
+				checkNeighborTrailing := func(maxLen int, baseCmd string) {
+					if len(fields) > maxLen {
+						extra := strings.Join(fields[maxLen:], " ")
+						findings = append(findings, cErr(lineNum,
+							fmt.Sprintf("comando '%s' não aceita argumentos extras na mesma linha (%q); no FRR cada atributo de neighbor deve ficar em linha própria — escreva '%s' nesta linha e 'neighbor %s %s' na linha seguinte",
+								baseCmd, extra, baseCmd, peer, extra)))
+					}
+				}
 				switch {
 				case len(fields) == 3 && fields[2] == "peer-group":
 					// Declaração: `neighbor <NAME> peer-group`
+					isPeerDecl = true
 					addDecl("peer-group", peer, bgpBlockID, lineNum)
 				case len(fields) >= 4 && fields[2] == "peer-group":
 					// Referência: `neighbor <PEER> peer-group <GROUP>`
+					isPeerDecl = true
 					addRef("peer-group", fields[3], bgpBlockID, lineNum)
+					if _, err := netip.ParseAddr(peer); err != nil {
+						findings = append(findings, cErr(lineNum,
+							fmt.Sprintf("neighbor %q em 'neighbor %s peer-group %s' deve ser um endereço IPv4/IPv6 válido (nunca hostname/rótulo; use 'neighbor %s interface peer-group %s' para BGP unnumbered)", peer, peer, fields[3], peer, fields[3])))
+					}
+					checkNeighborTrailing(4, fmt.Sprintf("neighbor %s peer-group %s", peer, fields[3]))
 				case len(fields) >= 5 && fields[2] == "interface" && fields[3] == "peer-group":
 					// BGP unnumbered: `neighbor <IF> interface peer-group <GROUP>`
+					isPeerDecl = true
 					addRef("peer-group", fields[4], bgpBlockID, lineNum)
+					checkNeighborTrailing(5, fmt.Sprintf("neighbor %s interface peer-group %s", peer, fields[4]))
+				case len(fields) >= 6 && fields[2] == "interface" && fields[3] == "v6only" && fields[4] == "peer-group":
+					isPeerDecl = true
+					addRef("peer-group", fields[5], bgpBlockID, lineNum)
+					checkNeighborTrailing(6, fmt.Sprintf("neighbor %s interface v6only peer-group %s", peer, fields[5]))
 				case len(fields) >= 4 && fields[2] == "remote-as":
+					isPeerDecl = true
+					_, isIP := netip.ParseAddr(peer)
+					_, isPG := decls[objKey{kind: "peer-group", name: peer, scope: bgpBlockID}]
+					if isIP != nil && !isPG {
+						findings = append(findings, cErr(lineNum,
+							fmt.Sprintf("neighbor %q em 'neighbor %s remote-as %s' não é um endereço IPv4/IPv6 válido nem um peer-group declarado; no FRR BGP use o endereço IP nu do vizinho (nunca hostname/rótulo ou CIDR com /máscara) ou declare 'neighbor %s peer-group' antes", peer, peer, fields[3], peer)))
+					}
 					rawAS := fields[3]
 					if rawAS != "external" && rawAS != "internal" {
 						if _, ok := parseASN(rawAS); !ok {
-							findings = append(findings, consistencyError(lineNum, fmt.Sprintf("remote-as inválido %q para neighbor %q", rawAS, peer)))
+							findings = append(findings, cErr(lineNum, fmt.Sprintf("remote-as inválido %q para neighbor %q", rawAS, peer)))
 						}
 					}
+					checkNeighborTrailing(4, fmt.Sprintf("neighbor %s remote-as %s", peer, rawAS))
 					if curBGP != nil {
 						if prevAS, exists := curBGP.remoteAS[peer]; exists && prevAS != rawAS {
-							findings = append(findings, consistencyError(lineNum,
+							findings = append(findings, cErr(lineNum,
 								fmt.Sprintf("neighbor %q tem remote-as conflitante: %q (linha %d) vs %q (linha %d)", peer, prevAS, curBGP.remoteLine[peer], rawAS, lineNum)))
 						} else {
 							curBGP.remoteAS[peer] = rawAS
@@ -683,12 +839,29 @@ func validateFRRConfStatic(content string) ([]validate.Finding, map[string]bool)
 						}
 					}
 				case len(fields) >= 5 && fields[2] == "interface" && fields[3] == "remote-as":
+					isPeerDecl = true
 					rawAS := fields[4]
 					if rawAS != "external" && rawAS != "internal" {
 						if _, ok := parseASN(rawAS); !ok {
-							findings = append(findings, consistencyError(lineNum, fmt.Sprintf("remote-as inválido %q para neighbor %q", rawAS, peer)))
+							findings = append(findings, cErr(lineNum, fmt.Sprintf("remote-as inválido %q para neighbor %q", rawAS, peer)))
 						}
 					}
+					checkNeighborTrailing(5, fmt.Sprintf("neighbor %s interface remote-as %s", peer, rawAS))
+				case len(fields) >= 6 && fields[2] == "interface" && fields[3] == "v6only" && fields[4] == "remote-as":
+					isPeerDecl = true
+					rawAS := fields[5]
+					if rawAS != "external" && rawAS != "internal" {
+						if _, ok := parseASN(rawAS); !ok {
+							findings = append(findings, cErr(lineNum, fmt.Sprintf("remote-as inválido %q para neighbor %q", rawAS, peer)))
+						}
+					}
+					checkNeighborTrailing(6, fmt.Sprintf("neighbor %s interface v6only remote-as %s", peer, rawAS))
+				case fields[2] == "activate":
+					checkNeighborTrailing(3, fmt.Sprintf("neighbor %s activate", peer))
+				case fields[2] == "route-reflector-client":
+					checkNeighborTrailing(3, fmt.Sprintf("neighbor %s route-reflector-client", peer))
+				case len(fields) >= 4 && fields[2] == "update-source":
+					checkNeighborTrailing(4, fmt.Sprintf("neighbor %s update-source %s", peer, fields[3]))
 				case fields[2] == "bfd":
 					requiredDaemons["bfdd"] = true
 					if prof := tokenAfter(fields[3:], "profile"); prof != "" {
@@ -725,6 +898,22 @@ func validateFRRConfStatic(content string) ([]validate.Finding, map[string]bool)
 						addRef("route-map", rm, 0, lineNum)
 					}
 				}
+				if curBGP != nil {
+					if isPeerDecl {
+						curBGP.declaredPeers[peer] = true
+					} else if !curBGP.declaredPeers[peer] {
+						findings = append(findings, cErr(lineNum,
+							fmt.Sprintf("neighbor %q usado antes de declarar 'neighbor %s remote-as <ASN>' ou 'peer-group'", peer, peer)))
+					}
+				}
+				if addrFamily == "" && (fields[2] == "activate" || fields[2] == "route-reflector-client") {
+					findings = append(findings, cErr(lineNum,
+						fmt.Sprintf("'neighbor %s %s' deve ficar dentro de 'address-family ipv4/ipv6 unicast', não no nível global de 'router bgp'", peer, fields[2])))
+				}
+				if addrFamily != "" && (fields[2] == "remote-as" || fields[2] == "description" || fields[2] == "update-source" || fields[2] == "ttl-security" || fields[2] == "ebgp-multihop" || fields[2] == "bfd" || (fields[2] == "peer-group" && len(fields) == 3)) {
+					findings = append(findings, cErr(lineNum,
+						fmt.Sprintf("'neighbor %s %s' deve ficar no nível global de 'router bgp', ANTES de 'address-family %s unicast' (dentro de address-family faz o vtysh sair do submodo e rejeitar 'exit-address-family')", peer, fields[2], addrFamily)))
+				}
 			}
 			// Outras referências de route-map / VRF dentro de router bgp.
 			if fields[0] == "table-map" && len(fields) >= 2 {
@@ -749,12 +938,12 @@ func validateFRRConfStatic(content string) ([]validate.Finding, map[string]bool)
 		case "router-ospf":
 			if len(fields) >= 3 && fields[0] == "ospf" && fields[1] == "router-id" {
 				if errMsg := checkRouterID(fields[2], "ospf router-id"); errMsg != "" {
-					findings = append(findings, consistencyError(lineNum, errMsg))
+					findings = append(findings, cErr(lineNum, errMsg))
 				}
 			}
 			if len(fields) >= 4 && fields[0] == "network" && hasToken(fields[2:], "area") {
 				if errMsg := checkCIDRToken(fields[1], false, "router ospf network"); errMsg != "" {
-					findings = append(findings, consistencyError(lineNum, errMsg))
+					findings = append(findings, cErr(lineNum, errMsg))
 				}
 				ospfNetworkByVRF[currentVRF] = append(ospfNetworkByVRF[currentVRF], lineNum)
 			}
@@ -789,17 +978,17 @@ func validateFRRConfStatic(content string) ([]validate.Finding, map[string]bool)
 		if !exists {
 			findings = append(findings, validate.Finding{
 				Severity: validate.SeverityError,
-				File:     "frr.conf",
+				File:     fileName,
 				Line:     ref.line,
 				Rule:     RuleStaticDanglingRef,
-				Message:  fmt.Sprintf("%s %q referenciado mas não definido em frr.conf", ref.key.kind, ref.key.name),
+				Message:  fmt.Sprintf("%s %q referenciado mas não definido em %s", ref.key.kind, ref.key.name, fileName),
 			})
 			continue
 		}
 		if declLine > ref.line {
 			findings = append(findings, validate.Finding{
 				Severity: validate.SeverityError,
-				File:     "frr.conf",
+				File:     fileName,
 				Line:     ref.line,
 				Rule:     RuleStaticDeclarationOrder,
 				Message:  fmt.Sprintf("%s %q referenciado na linha %d antes da sua declaração na linha %d", ref.key.kind, ref.key.name, ref.line, declLine),
@@ -809,8 +998,8 @@ func validateFRRConfStatic(content string) ([]validate.Finding, map[string]bool)
 
 	// Regra 7 (cont.): consistência IS-IS (interface referencia instância sem bloco `router isis`)
 	for _, ref := range isisIfRefs {
-		if !isisRouters[ref.vrf+"\x00"+ref.tag] {
-			findings = append(findings, consistencyError(ref.line,
+		if _, ok := isisRouters[ref.vrf+"\x00"+ref.tag]; !ok {
+			findings = append(findings, cErr(ref.line,
 				fmt.Sprintf("instância IS-IS %q referenciada na interface (VRF %q) sem bloco 'router isis %s' correspondente", ref.tag, ref.vrf, ref.tag)))
 		}
 	}
@@ -819,7 +1008,7 @@ func validateFRRConfStatic(content string) ([]validate.Finding, map[string]bool)
 	for vrf, netLines := range ospfNetworkByVRF {
 		if ifLine, hasIfArea := ospfIfAreaByVRF[vrf]; hasIfArea {
 			for _, nl := range netLines {
-				findings = append(findings, consistencyError(nl,
+				findings = append(findings, cErr(nl,
 					fmt.Sprintf("conflito OSPF na VRF %q: 'network ... area' não pode coexistir com 'ip ospf area' (linha %d)", vrf, ifLine)))
 			}
 		}
@@ -828,7 +1017,10 @@ func validateFRRConfStatic(content string) ([]validate.Finding, map[string]bool)
 	return findings, requiredDaemons
 }
 
-func validateDaemonsFile(content string, requiredDaemons map[string]bool) []validate.Finding {
+func validateDaemonsFile(fileName, content string, requiredDaemons map[string]bool) []validate.Finding {
+	if fileName == "" {
+		fileName = "daemons"
+	}
 	findings := []validate.Finding{}
 	values := make(map[string]string)
 
@@ -843,7 +1035,7 @@ func validateDaemonsFile(content string, requiredDaemons map[string]bool) []vali
 		if mustachePlaceholderRE.MatchString(trimmed) || angleSecretRE.MatchString(trimmed) {
 			findings = append(findings, validate.Finding{
 				Severity: validate.SeverityError,
-				File:     "daemons",
+				File:     fileName,
 				Line:     lineNum,
 				Rule:     RuleStaticLiteralSecret,
 				Message:  "placeholder proibido encontrado em daemons",
@@ -854,7 +1046,7 @@ func validateDaemonsFile(content string, requiredDaemons map[string]bool) []vali
 		if m == nil {
 			findings = append(findings, validate.Finding{
 				Severity: validate.SeverityError,
-				File:     "daemons",
+				File:     fileName,
 				Line:     lineNum,
 				Rule:     RuleStaticDaemonsFile,
 				Message:  fmt.Sprintf("linha inválida em daemons %q: use o formato '<daemon>=yes|no' (ex.: bgpd=yes)", trimmed),
@@ -867,7 +1059,7 @@ func validateDaemonsFile(content string, requiredDaemons map[string]bool) []vali
 		if knownDaemonToggleKeys[key] && val != "yes" && val != "no" {
 			findings = append(findings, validate.Finding{
 				Severity: validate.SeverityError,
-				File:     "daemons",
+				File:     fileName,
 				Line:     lineNum,
 				Rule:     RuleStaticDaemonsFile,
 				Message:  fmt.Sprintf("valor inválido para %s=%q em daemons (esperado 'yes' ou 'no')", key, val),
@@ -878,7 +1070,7 @@ func validateDaemonsFile(content string, requiredDaemons map[string]bool) []vali
 	if len(values) == 0 {
 		findings = append(findings, validate.Finding{
 			Severity: validate.SeverityError,
-			File:     "daemons",
+			File:     fileName,
 			Rule:     RuleStaticDaemonsFile,
 			Message:  "arquivo daemons vazio: declare ao menos os daemons habilitados no formato '<daemon>=yes'",
 		})
@@ -888,7 +1080,7 @@ func validateDaemonsFile(content string, requiredDaemons map[string]bool) []vali
 	if values["zebra"] == "no" {
 		findings = append(findings, validate.Finding{
 			Severity: validate.SeverityError,
-			File:     "daemons",
+			File:     fileName,
 			Rule:     RuleStaticDaemonsFile,
 			Message:  "zebra=no em daemons: zebra é obrigatório para operação do FRR",
 		})
@@ -904,9 +1096,9 @@ func validateDaemonsFile(content string, requiredDaemons map[string]bool) []vali
 		if values[d] != "yes" {
 			findings = append(findings, validate.Finding{
 				Severity: validate.SeverityError,
-				File:     "daemons",
+				File:     fileName,
 				Rule:     RuleStaticDaemonsFile,
-				Message:  fmt.Sprintf("daemon %q exigido por frr.conf não está habilitado com '%s=yes' em daemons", d, d),
+				Message:  fmt.Sprintf("daemon %q exigido por frr.conf não está habilitado com '%s=yes' em %s", d, d, fileName),
 			})
 		}
 	}
@@ -914,7 +1106,10 @@ func validateDaemonsFile(content string, requiredDaemons map[string]bool) []vali
 	return findings
 }
 
-func validateVtyshConf(content string) []validate.Finding {
+func validateVtyshConf(fileName, content string) []validate.Finding {
+	if fileName == "" {
+		fileName = "vtysh.conf"
+	}
 	findings := []validate.Finding{}
 	hasIntegrated := false
 
@@ -927,7 +1122,7 @@ func validateVtyshConf(content string) []validate.Finding {
 		if strings.Contains(trimmed, "!") {
 			findings = append(findings, validate.Finding{
 				Severity: validate.SeverityError,
-				File:     "vtysh.conf",
+				File:     fileName,
 				Line:     lineNum,
 				Rule:     RuleStaticInlineComment,
 				Message:  "comentário '!' inline na mesma linha em vtysh.conf",
@@ -936,7 +1131,7 @@ func validateVtyshConf(content string) []validate.Finding {
 		if mustachePlaceholderRE.MatchString(trimmed) || angleSecretRE.MatchString(trimmed) {
 			findings = append(findings, validate.Finding{
 				Severity: validate.SeverityError,
-				File:     "vtysh.conf",
+				File:     fileName,
 				Line:     lineNum,
 				Rule:     RuleStaticLiteralSecret,
 				Message:  "placeholder proibido encontrado em vtysh.conf",
@@ -948,7 +1143,7 @@ func validateVtyshConf(content string) []validate.Finding {
 		case "no service integrated-vtysh-config":
 			findings = append(findings, validate.Finding{
 				Severity: validate.SeverityError,
-				File:     "vtysh.conf",
+				File:     fileName,
 				Line:     lineNum,
 				Rule:     RuleStaticVtyshConf,
 				Message:  "vtysh.conf desabilita 'service integrated-vtysh-config'",
@@ -959,7 +1154,7 @@ func validateVtyshConf(content string) []validate.Finding {
 	if !hasIntegrated {
 		findings = append(findings, validate.Finding{
 			Severity: validate.SeverityError,
-			File:     "vtysh.conf",
+			File:     fileName,
 			Rule:     RuleStaticVtyshConf,
 			Message:  "vtysh.conf deve declarar 'service integrated-vtysh-config'",
 		})
@@ -1048,10 +1243,10 @@ func checkPrefixListCIDR(fields []string, ipv6 bool) string {
 	return ""
 }
 
-func consistencyError(line int, msg string) validate.Finding {
+func consistencyErrorFile(fileName string, line int, msg string) validate.Finding {
 	return validate.Finding{
 		Severity: validate.SeverityError,
-		File:     "frr.conf",
+		File:     fileName,
 		Line:     line,
 		Rule:     RuleStaticConsistency,
 		Message:  msg,

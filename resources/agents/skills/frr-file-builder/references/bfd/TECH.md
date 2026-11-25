@@ -58,6 +58,8 @@ Each of these blocks the build while missing.
 
 ### Ask When the Request Implies It
 
+Ask an item below ONLY if the request explicitly mentions that feature and omits a required value. Otherwise apply the standard default (default VRF, single-hop directly connected link, FRR defaults of detect-multiplier 3 and 300 ms intervals) in `assumptions` and do NOT ask.
+
 | Missing | Question |
 |---------|----------|
 | Timers | Which detect-multiplier, receive-interval and transmit-interval do the sessions of `<client>` use? |

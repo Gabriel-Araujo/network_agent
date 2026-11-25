@@ -263,6 +263,106 @@ func TestConnectEmbedAgentAlignsWithRAGDefault(t *testing.T) {
 	}
 }
 
+func TestRunEvidenceStageAuxiliaryBFDRetrieval(t *testing.T) {
+	run := NewRunStore(filepath.Join(t.TempDir(), "runs", "builder"))
+	briefJSON := `{
+		"objective": "Configure BGP RR1 and RR2 with eBGP transits and BFD",
+		"devices": [
+			{"label": "RR1", "role": "rr", "platform": "FRR", "managed": true, "daemons": ["zebra", "bgpd", "bfdd"]},
+			{"label": "Transit-A", "role": "transit", "platform": "external", "managed": false, "daemons": []}
+		],
+		"sessions": [{"from": "RR1", "to": "Transit-A", "type": "eBGP"}],
+		"known_facts": ["AS 65001", "BFD timers 300ms/300ms multiplier 3"],
+		"assumptions": []
+	}`
+	if _, err := run.WriteArtifact(StageIntent, "brief.json", []byte(briefJSON)); err != nil {
+		t.Fatalf("WriteArtifact brief.json: %v", err)
+	}
+
+	var seenProtocols []string
+	outcome, err := RunEvidenceStage(context.Background(), run, EvidenceOptions{
+		Tech: "bgp",
+		Retriever: func(ctx context.Context, queries []rag.QuerySuggestion, filters rag.Filters) ([]rag.Chunk, error) {
+			seenProtocols = append(seenProtocols, filters.Protocol)
+			switch filters.Protocol {
+			case "bgp":
+				out := make([]rag.Chunk, 0, 8)
+				for i := 1; i <= 8; i++ {
+					out = append(out, rag.Chunk{
+						ChunkID:     fmt.Sprintf("bgp-%d", i),
+						Protocol:    "bgp",
+						Daemon:      "bgpd",
+						SectionPath: fmt.Sprintf("BGP > Section %d", i),
+						SourceURL:   "https://docs.frrouting.org/bgp.html",
+						Content:     fmt.Sprintf("bgp chunk %d", i),
+					})
+				}
+				return out, nil
+			case "bfd":
+				if len(queries) > 0 && strings.Contains(queries[0].Query, "neighbor") {
+					return []rag.Chunk{
+						{
+							ChunkID:     "bfd-2",
+							Protocol:    "bfd",
+							Daemon:      "bfdd",
+							SectionPath: "BFD > BFDd Commands > BGP BFD Configuration",
+							SourceURL:   "https://docs.frrouting.org/bfd.html",
+							Content:     "neighbor PEER bfd profile BFDPROF",
+						},
+					}, nil
+				}
+				return []rag.Chunk{
+					{
+						ChunkID:     "bfd-1",
+						Protocol:    "bfd",
+						Daemon:      "bfdd",
+						SectionPath: "BFD > Configuration",
+						SourceURL:   "https://docs.frrouting.org/bfd.html",
+						Content:     "bfd\n profile fast\n  receive-interval 300\n",
+					},
+				}, nil
+			default:
+				return nil, nil
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunEvidenceStage() error = %v", err)
+	}
+	if outcome.Report.Degraded {
+		t.Fatalf("não esperava degradação: %+v", outcome.Report)
+	}
+	if !slices.Equal(seenProtocols, []string{"bgp", "bfd", "bfd"}) {
+		t.Fatalf("protocolos consultados = %v, want [bgp bfd bfd]", seenProtocols)
+	}
+	if len(outcome.Report.Chunks) != MaxEvidenceChunks {
+		t.Fatalf("len(Chunks) = %d, want %d", len(outcome.Report.Chunks), MaxEvidenceChunks)
+	}
+	bfdHits := 0
+	for _, c := range outcome.Report.Chunks {
+		if strings.Contains(c.Section, "BFD") {
+			bfdHits++
+		}
+	}
+	if bfdHits != 2 {
+		t.Fatalf("esperava 2 chunks BFD preservados no teto de %d, obteve %d: %+v", MaxEvidenceChunks, bfdHits, outcome.Report.Chunks)
+	}
+
+	// Erro na consulta auxiliar não deve degradar a evidência principal.
+	outcomeFallback, err := RunEvidenceStage(context.Background(), run, EvidenceOptions{
+		Tech: "bgp",
+		Retriever: func(ctx context.Context, queries []rag.QuerySuggestion, filters rag.Filters) ([]rag.Chunk, error) {
+			if filters.Protocol == "bfd" {
+				return nil, errors.New("bfd timeout")
+			}
+			return []rag.Chunk{{ChunkID: "bgp-only", Protocol: "bgp", Content: "bgp syntax"}}, nil
+		},
+	})
+	if err != nil || outcomeFallback.Report.Degraded || len(outcomeFallback.Report.Chunks) != 1 {
+		t.Fatalf("erro auxiliar não deveria degradar evidência principal: err=%v report=%+v", err, outcomeFallback.Report)
+	}
+}
+
 func joinQueryTexts(qs []rag.QuerySuggestion) string {
 	parts := make([]string, len(qs))
 	for i, q := range qs {

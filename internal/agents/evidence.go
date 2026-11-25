@@ -52,6 +52,7 @@ type BriefDevice struct {
 	Label    string   `json:"label"`
 	Role     string   `json:"role"`
 	Platform string   `json:"platform"`
+	Managed  bool     `json:"managed"`
 	Daemons  []string `json:"daemons"`
 }
 
@@ -374,11 +375,93 @@ func DefaultChunkRetriever(ctx context.Context, queries []rag.QuerySuggestion, f
 	return retriever.RetrieveChunks(ctx, cfg, queries, filters)
 }
 
+type auxiliaryEvidenceQuery struct {
+	Protocol string
+	Queries  []rag.QuerySuggestion
+	MaxTake  int
+}
+
+// deriveAuxiliaryEvidenceQueries identifica protocolos auxiliares indexados sob
+// um `protocol` distinto na base RAG (ex.: `bfd` para `bfdd` quando o tech pack
+// principal é `bgp`/`ospf`/`isis`, ou `evpn` em topologias BGP EVPN/VXLAN).
+func deriveAuxiliaryEvidenceQueries(brief Brief, tech string) []auxiliaryEvidenceQuery {
+	tech = strings.ToLower(strings.TrimSpace(tech))
+	corpus := strings.ToLower(strings.Join([]string{
+		brief.Objective,
+		strings.Join(brief.KnownFacts, "\n"),
+		strings.Join(brief.Assumptions, "\n"),
+	}, "\n"))
+
+	var out []auxiliaryEvidenceQuery
+
+	if tech != "bfd" && briefUsesBFD(brief, corpus) {
+		out = append(out, auxiliaryEvidenceQuery{
+			Protocol: "bfd",
+			Queries: []rag.QuerySuggestion{
+				{Query: "bfd profile receive-interval transmit-interval detect-multiplier"},
+			},
+			MaxTake: 1,
+		})
+		switch tech {
+		case "bgp":
+			out = append(out, auxiliaryEvidenceQuery{
+				Protocol: "bfd",
+				Queries:  []rag.QuerySuggestion{{Query: "neighbor bfd profile"}},
+				MaxTake:  1,
+			})
+		case "ospf":
+			out = append(out, auxiliaryEvidenceQuery{
+				Protocol: "bfd",
+				Queries:  []rag.QuerySuggestion{{Query: "ip ospf bfd profile"}},
+				MaxTake:  1,
+			})
+		case "isis":
+			out = append(out, auxiliaryEvidenceQuery{
+				Protocol: "bfd",
+				Queries:  []rag.QuerySuggestion{{Query: "isis bfd profile"}},
+				MaxTake:  1,
+			})
+		}
+	}
+
+	if tech == "bgp" && (strings.Contains(corpus, "evpn") || strings.Contains(corpus, "vxlan")) {
+		out = append(out, auxiliaryEvidenceQuery{
+			Protocol: "evpn",
+			Queries: []rag.QuerySuggestion{
+				{Query: "FRR bgp l2vpn evpn vxlan configuration"},
+			},
+			MaxTake: 2,
+		})
+	}
+
+	return out
+}
+
+func briefUsesBFD(brief Brief, corpusLower string) bool {
+	for _, d := range brief.Devices {
+		for _, dm := range d.Daemons {
+			if strings.EqualFold(strings.TrimSpace(dm), "bfdd") {
+				return true
+			}
+		}
+	}
+	if strings.Contains(corpusLower, "bfd") {
+		return true
+	}
+	for _, s := range brief.Sessions {
+		if strings.Contains(strings.ToLower(s.Type), "bfd") {
+			return true
+		}
+	}
+	return false
+}
+
 // RunEvidenceStage executa o Stage 02-evidence (`executor: script`): lê
 // 01-intent/brief.json da Run tree, deriva queries deterministicamente, consulta
-// o retriever em nível de chunks filtrado por {{TECH}} e grava
-// 02-evidence/evidence.json. Indisponibilidade do banco/embedder ou retorno
-// vazio degradam explicitamente sem abortar a Run.
+// o retriever em nível de chunks filtrado por {{TECH}} (e protocolos auxiliares
+// como BFD quando presentes no briefing) e grava 02-evidence/evidence.json.
+// Indisponibilidade do banco/embedder ou retorno vazio degradam explicitamente
+// sem abortar a Run.
 func RunEvidenceStage(ctx context.Context, run *RunStore, opts EvidenceOptions) (*EvidenceOutcome, error) {
 	if run == nil {
 		return nil, fmt.Errorf("agents: RunStore obrigatório para %s", StageEvidence)
@@ -412,6 +495,21 @@ func RunEvidenceStage(ctx context.Context, run *RunStore, opts EvidenceOptions) 
 
 	rawChunks, rErr := retrieveFn(retCtx, queries, filters)
 
+	var auxMapped []EvidenceChunk
+	if rErr == nil {
+		for _, aux := range deriveAuxiliaryEvidenceQueries(brief, tech) {
+			auxRaw, auxErr := retrieveFn(retCtx, aux.Queries, rag.Filters{Protocol: aux.Protocol})
+			if auxErr != nil || len(auxRaw) == 0 {
+				continue
+			}
+			take := aux.MaxTake
+			if take <= 0 {
+				take = 1
+			}
+			auxMapped = append(auxMapped, mapEvidenceChunks(auxRaw, take)...)
+		}
+	}
+
 	var report EvidenceReport
 	var warning string
 
@@ -424,7 +522,7 @@ func RunEvidenceStage(ctx context.Context, run *RunStore, opts EvidenceOptions) 
 		}
 		warning = fmt.Sprintf("Stage %s degradado (%s); o pipeline continuará apenas com o Tech pack.", StageEvidence, reason)
 	} else {
-		chunks := mapEvidenceChunks(rawChunks, maxChunks)
+		chunks := mergeEvidenceChunks(rawChunks, auxMapped, maxChunks)
 		if len(chunks) == 0 {
 			reason := fmt.Sprintf("nenhum trecho de documentação FRR retornado para %q", tech)
 			report = EvidenceReport{
@@ -461,6 +559,62 @@ func RunEvidenceStage(ctx context.Context, run *RunStore, opts EvidenceOptions) 
 	}, nil
 }
 
+// mergeEvidenceChunks combina os chunks do protocolo principal com chunks de
+// protocolos auxiliares (ex.: BFD), reservando espaço para os auxiliares sem
+// ultrapassar maxChunks e deduplicando por origem/seção/texto.
+func mergeEvidenceChunks(primaryRaw []rag.Chunk, auxChunks []EvidenceChunk, maxChunks int) []EvidenceChunk {
+	if maxChunks <= 0 {
+		return []EvidenceChunk{}
+	}
+	if len(auxChunks) == 0 {
+		return mapEvidenceChunks(primaryRaw, maxChunks)
+	}
+
+	// Deduplica auxiliares mantendo a ordem e garantindo ao menos 1 slot para o protocolo principal.
+	maxAux := len(auxChunks)
+	if maxAux >= maxChunks {
+		maxAux = max(maxChunks-1, 0)
+	}
+	seenContent := make(map[string]bool, maxChunks)
+	dedupAux := make([]EvidenceChunk, 0, maxAux)
+	for _, c := range auxChunks {
+		if len(dedupAux) >= maxAux {
+			break
+		}
+		key := c.Source + "\x00" + c.Section + "\x00" + c.Text
+		if seenContent[key] {
+			continue
+		}
+		seenContent[key] = true
+		dedupAux = append(dedupAux, c)
+	}
+
+	primaryBudget := maxChunks - len(dedupAux)
+	primary := mapEvidenceChunks(primaryRaw, primaryBudget)
+	out := make([]EvidenceChunk, 0, len(primary)+len(dedupAux))
+	seenOut := make(map[string]bool, maxChunks)
+	for _, c := range primary {
+		key := c.Source + "\x00" + c.Section + "\x00" + c.Text
+		if seenOut[key] {
+			continue
+		}
+		seenOut[key] = true
+		out = append(out, c)
+	}
+	for _, c := range dedupAux {
+		if len(out) >= maxChunks {
+			break
+		}
+		key := c.Source + "\x00" + c.Section + "\x00" + c.Text
+		if seenOut[key] {
+			continue
+		}
+		seenOut[key] = true
+		out = append(out, c)
+	}
+	return out
+}
+
 func mapEvidenceChunks(raw []rag.Chunk, maxChunks int) []EvidenceChunk {
 	out := make([]EvidenceChunk, 0, min(len(raw), maxChunks))
 	seen := make(map[string]bool, len(raw))
@@ -484,14 +638,15 @@ func mapEvidenceChunks(raw []rag.Chunk, maxChunks int) []EvidenceChunk {
 
 		section := strings.TrimSpace(c.SectionPath)
 
-		dedupeKey := strings.TrimSpace(c.ChunkID)
-		if dedupeKey == "" {
-			dedupeKey = source + "\x00" + section + "\x00" + text
-		}
-		if seen[dedupeKey] {
+		dedupeID := strings.TrimSpace(c.ChunkID)
+		contentKey := source + "\x00" + section + "\x00" + text
+		if (dedupeID != "" && seen["id:"+dedupeID]) || seen["content:"+contentKey] {
 			continue
 		}
-		seen[dedupeKey] = true
+		if dedupeID != "" {
+			seen["id:"+dedupeID] = true
+		}
+		seen["content:"+contentKey] = true
 
 		out = append(out, EvidenceChunk{
 			Source:     source,

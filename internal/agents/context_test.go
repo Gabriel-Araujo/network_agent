@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/Gabriel-Araujo/network_agent/internal/config"
+	"github.com/Gabriel-Araujo/network_agent/internal/frr/validate"
 )
 
 func TestAssembleRealBuilderAllStages(t *testing.T) {
@@ -176,6 +177,7 @@ func TestAssembleNamedInCasesAndErrors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenRunStore: %v", err)
 	}
+	_, _ = run.WriteArtifact("01-intent", "brief.json", []byte(`{"objective":"OSPF","devices":[],"sessions":[],"known_facts":[],"assumptions":[]}`))
 	_, _ = run.WriteArtifact("02-evidence", "evidence.json", []byte(`{"chunks":[],"degraded":false,"reason":""}`))
 	_, _ = run.WriteArtifact("03-plan", "plan.md", []byte("## Blocks\nOSPF\n"))
 
@@ -341,4 +343,214 @@ func hasSkippedNamedIn(inputs []ResolvedInput) bool {
 		}
 	}
 	return false
+}
+
+func TestAssembleStageContextRetryLineNumbersAndMultiDevice(t *testing.T) {
+	restore := config.SetDir(t.TempDir())
+	defer restore()
+
+	ag, err := Load("builder")
+	if err != nil {
+		t.Fatalf("Load(builder): %v", err)
+	}
+	run := NewRunStore(filepath.Join(t.TempDir(), "runs", "builder"))
+	_, _ = run.WriteArtifact(StageIntent, "brief.json", []byte(`{"objective":"multi","devices":[],"sessions":[],"known_facts":[],"assumptions":[]}`))
+	_, _ = run.WriteArtifact(StageEvidence, "evidence.json", []byte(`{"chunks":[],"degraded":false}`))
+	_, _ = run.WriteArtifact(StagePlan, "plan.md", []byte("## Files touched\n- rr/frr.conf\n- c1/frr.conf\n"))
+	_, _ = run.WriteArtifact(StagePlan, "example.md", []byte("ibgp-route-reflector.md\nwhy: test\n"))
+	_, _ = run.WriteArtifact(StageValidate, "report.json", []byte(`{"pass":false,"findings":[{"file":"c1/frr.conf","line":2,"message":"err"}]}`))
+	if err := run.ReplaceStageArtifacts(StageRender, map[string][]byte{
+		"rr/frr.conf": []byte("frr defaults traditional\nhostname rr\n"),
+		"c1/frr.conf": []byte("frr defaults traditional\nhostname c1\n"),
+	}); err != nil {
+		t.Fatalf("ReplaceStageArtifacts: %v", err)
+	}
+
+	// Em retry de 04-render, os arquivos anteriores devem vir numerados por linha (1-based).
+	retryCtx, err := ag.AssembleStageContext(StageRender, AssembleOptions{
+		Tech:  "bgp",
+		Run:   run,
+		Retry: true,
+	})
+	if err != nil {
+		t.Fatalf("AssembleStageContext(04-render retry): %v", err)
+	}
+	for _, want := range []string{"### rr/frr.conf", "### c1/frr.conf", "   1 | frr defaults traditional", "   2 | hostname c1"} {
+		if !strings.Contains(retryCtx.UserPrompt, want) {
+			t.Errorf("04-render retry UserPrompt missing %q:\n%s", want, retryCtx.UserPrompt)
+		}
+	}
+
+	// Em 06-review, os mesmos arquivos <device>/frr.conf devem ser lidos SEM prefixo de linha.
+	reviewCtx, err := ag.AssembleStageContext(StageReview, AssembleOptions{
+		Tech: "bgp",
+		Run:  run,
+	})
+	if err != nil {
+		t.Fatalf("AssembleStageContext(06-review): %v", err)
+	}
+	for _, want := range []string{"### rr/frr.conf", "### c1/frr.conf", "hostname rr", "hostname c1"} {
+		if !strings.Contains(reviewCtx.UserPrompt, want) {
+			t.Errorf("06-review UserPrompt missing %q:\n%s", want, reviewCtx.UserPrompt)
+		}
+	}
+	if strings.Contains(reviewCtx.UserPrompt, "   1 | frr defaults traditional") {
+		t.Errorf("06-review UserPrompt não deve conter prefixos de número de linha")
+	}
+}
+
+func TestValidateNamedSelectionToleratesOmittedExtAndExamplesPrefix(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, filepath.Join(dir, "multihoming-traffic-engineering.md"), "# Example\n")
+	writeFixture(t, filepath.Join(dir, "ebgp-peer.md"), "# Peer\n")
+
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"multihoming-traffic-engineering\nwhy: omitted .md", "multihoming-traffic-engineering.md"},
+		{"references/bgp/examples/multihoming-traffic-engineering.md\nwhy: full path from TECH.md", "multihoming-traffic-engineering.md"},
+		{"examples/ebgp-peer\nwhy: prefix and omitted .md", "ebgp-peer.md"},
+	} {
+		got, ok, err := ValidateNamedSelection(dir, tc.in)
+		if err != nil || !ok || got != tc.want {
+			t.Errorf("ValidateNamedSelection(%q) = (%q, %v, %v), want (%q, true, nil)", tc.in, got, ok, err, tc.want)
+		}
+	}
+
+	// Path traversal continua estritamente bloqueado.
+	for _, bad := range []string{"../ebgp-peer.md\nwhy: escape", "references/../ebgp-peer.md\nwhy: escape", "/etc/passwd\nwhy: abs"} {
+		if _, _, err := ValidateNamedSelection(dir, bad); !errors.Is(err, ErrInvalidNamedSelection) {
+			t.Errorf("ValidateNamedSelection(%q) err = %v, want ErrInvalidNamedSelection", bad, err)
+		}
+	}
+}
+
+func TestAssembleRenderDeviceContextAndSlicePlan(t *testing.T) {
+	restore := config.SetDir(t.TempDir())
+	defer restore()
+
+	ag, err := Load("builder")
+	if err != nil {
+		t.Fatalf("Load(builder): %v", err)
+	}
+	renderStage, ok := ag.StageByName(StageRender)
+	if !ok {
+		t.Fatal("04-render stage not found")
+	}
+
+	run := NewRunStore(filepath.Join(t.TempDir(), "runs", "builder"))
+	evidencePayload := `{"chunks":[{"id":"c1","content":"BGP RFC 4271"}],"degraded":false}`
+	multiPlan := strings.Join([]string{
+		"## Files touched",
+		"- `rr1/frr.conf` — RR1 config",
+		"- `rr1/daemons` — enable bfdd on RR1",
+		"- `leaf1/frr.conf` — LEAF1 config",
+		"",
+		"## Daemons",
+		"RR1: zebra, bgpd, bfdd. LEAF1: zebra, bgpd.",
+		"",
+		"## Blocks",
+		"Política compartilhada AS 65001.",
+		"",
+		"### rr1/frr.conf",
+		"- RR1 router-id 10.0.0.1 e eBGP Transit-A.",
+		"",
+		"### leaf1/frr.conf",
+		"- LEAF1 router-id 10.0.0.3 e iBGP para RR1.",
+		"",
+		"## Security posture",
+		"Sem regressão.",
+		"",
+		"## Performance posture",
+		"BFD em RR1.",
+		"",
+		"## Rollback",
+		"Restaurar backup e executar frr-reload.py.",
+		"",
+		"## Version notes",
+		"ASSUMPTION: FRR version unknown.",
+	}, "\n")
+
+	briefPayload := `{"objective":"multi","devices":[{"label":"RR1","managed":true}],"known_facts":["AS 65001","LEAF1 10.0.0.3"]}`
+	_, _ = run.WriteArtifact(StageIntent, "brief.json", []byte(briefPayload))
+	_, _ = run.WriteArtifact(StageEvidence, "evidence.json", []byte(evidencePayload))
+	_, _ = run.WriteArtifact(StagePlan, "plan.md", []byte(multiPlan))
+	_, _ = run.WriteArtifact(StagePlan, "example.md", []byte("ibgp-route-reflector.md\nwhy: multi-router\n"))
+
+	rr1Target := DeviceRenderTarget{Slug: "rr1", Files: []string{"frr.conf", "daemons"}}
+	leaf1Target := DeviceRenderTarget{Slug: "leaf1", Files: []string{"frr.conf"}}
+
+	ctxRR1, err := AssembleRenderDeviceContext(ag, *renderStage, "bgp", run, rr1Target, true, nil, nil, "")
+	if err != nil {
+		t.Fatalf("AssembleRenderDeviceContext(rr1): %v", err)
+	}
+	ctxLeaf1, err := AssembleRenderDeviceContext(ag, *renderStage, "bgp", run, leaf1Target, true, nil, nil, "")
+	if err != nil {
+		t.Fatalf("AssembleRenderDeviceContext(leaf1): %v", err)
+	}
+
+	// 1. SystemPrompt 100% byte-a-byte idêntico entre dispositivos distintos.
+	if ctxRR1.SystemPrompt != ctxLeaf1.SystemPrompt {
+		t.Fatalf("SystemPrompt divergiu entre rr1 e leaf1 (quebra KV/prefix cache)")
+	}
+	if !strings.Contains(ctxRR1.SystemPrompt, "## Output Format (Walker Contract)") {
+		t.Errorf("SystemPrompt sem bloco ## Output Format (Walker Contract)")
+	}
+
+	// 2. UserPrompt começa com o bloco evidence.json + brief.json idêntico byte-a-byte.
+	wantPrefix := "## Previous stage: ../02-evidence/evidence.json\n\n" + evidencePayload +
+		"\n\n---\n\n## Previous stage: ../01-intent/brief.json\n\n" + briefPayload
+	if !strings.HasPrefix(ctxRR1.UserPrompt, wantPrefix) || !strings.HasPrefix(ctxLeaf1.UserPrompt, wantPrefix) {
+		t.Fatalf("UserPrompt não começa com prefixo invariante de evidence.json + brief.json")
+	}
+
+	// 3. SlicePlanForDevice em multi-device isola apenas o roteador alvo, preserva intro e omite Rollback/Files touched.
+	if !strings.Contains(ctxRR1.UserPrompt, "Política compartilhada AS 65001.") || !strings.Contains(ctxRR1.UserPrompt, "### rr1/frr.conf") {
+		t.Errorf("ctxRR1 faltando intro compartilhada ou bloco rr1:\n%s", ctxRR1.UserPrompt)
+	}
+	if strings.Contains(ctxRR1.UserPrompt, "### leaf1/frr.conf") || strings.Contains(ctxRR1.UserPrompt, "## Rollback") || strings.Contains(ctxRR1.UserPrompt, "## Files touched") {
+		t.Errorf("ctxRR1 vazou bloco de outro dispositivo, Rollback ou Files touched:\n%s", ctxRR1.UserPrompt)
+	}
+	if !strings.Contains(ctxLeaf1.UserPrompt, "### leaf1/frr.conf") || strings.Contains(ctxLeaf1.UserPrompt, "### rr1/frr.conf") {
+		t.Errorf("ctxLeaf1 não isolou corretamente leaf1:\n%s", ctxLeaf1.UserPrompt)
+	}
+
+	// 4. Target Device proíbe explicitamente daemons/vtysh.conf quando fora de target.Files.
+	if strings.Contains(ctxRR1.UserPrompt, "Do NOT emit `daemons`") {
+		t.Errorf("ctxRR1 não deveria proibir daemons quando planejado")
+	}
+	if !strings.Contains(ctxRR1.UserPrompt, "Do NOT emit `vtysh.conf`") {
+		t.Errorf("ctxRR1 deveria proibir vtysh.conf")
+	}
+	if !strings.Contains(ctxLeaf1.UserPrompt, "Do NOT emit `daemons`") || !strings.Contains(ctxLeaf1.UserPrompt, "Do NOT emit `vtysh.conf`") {
+		t.Errorf("ctxLeaf1 deveria proibir daemons e vtysh.conf")
+	}
+
+	// 5. Single-device SlicePlanForDevice preserva plan.md completo omitindo apenas ## Rollback.
+	singleSliced := SlicePlanForDevice("## Files touched\n- `frr.conf` — ok\n\n## Blocks\n- BGP\n\n## Rollback\nRestore\n\n## Version notes\nUnknown\n", "", false)
+	if !strings.Contains(singleSliced, "## Files touched") || !strings.Contains(singleSliced, "## Version notes") || strings.Contains(singleSliced, "## Rollback") {
+		t.Errorf("SlicePlanForDevice(single) inesperado:\n%s", singleSliced)
+	}
+
+	// 6. Retry only filtra artefatos nus do alvo (com números de linha) e findings do alvo.
+	retryCtx, err := AssembleRenderDeviceContext(
+		ag,
+		*renderStage,
+		"bgp",
+		run,
+		rr1Target,
+		true,
+		map[string]string{"frr.conf": "frr defaults traditional\nhostname RR1\n"},
+		[]validate.Finding{{Severity: validate.SeverityError, File: "rr1/frr.conf", Line: 2, Rule: "static.test", Message: "bad line"}},
+		"- Retry note",
+	)
+	if err != nil {
+		t.Fatalf("AssembleRenderDeviceContext(retry): %v", err)
+	}
+	for _, want := range []string{"### frr.conf", "   1 | frr defaults traditional", `"rule": "static.test"`, "- Retry note"} {
+		if !strings.Contains(retryCtx.UserPrompt, want) && !strings.Contains(retryCtx.SystemPrompt, want) {
+			t.Errorf("retryCtx faltando %q", want)
+		}
+	}
 }

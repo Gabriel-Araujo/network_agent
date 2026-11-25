@@ -5,9 +5,13 @@ description: "Produces the content of an FRRouting configuration for any FRR tec
 
 # FRR configuration content
 
-Following this body produces text and nothing else: the content of an FRR configuration. For a
-new configuration it is the whole integrated file; for an existing one it is only the lines to
-add or change.
+Following this body produces FRR configuration files and a `README.md` explaining how to use them.
+For a single new router configuration, emit one whole integrated `frr.conf`; for an existing router
+configuration, emit only the lines to add or change; for a multi-router topology where the request
+asks for configurations for more than one managed FRR router, emit one separate integrated
+`<slug>/frr.conf` per managed FRR router (lowercase `[a-z0-9-]` slug, never for external peers).
+Always accompany the generated configuration file(s) with a `README.md` explaining how to install,
+test, apply, verify, and roll back them.
 
 ## Sources
 
@@ -83,7 +87,9 @@ used here.
 
   `hostname` takes the router name the request gives. With no name given, leave the `hostname`
   line out: a router name is never invented.
-- One integrated file: never a file per daemon, never `bgpd.conf`.
+- One integrated `frr.conf` per FRR router: never a file per daemon (`bgpd.conf`, `ospfd.conf`),
+  and never multiple routers combined into one `frr.conf`. Emit `daemons` and/or `vtysh.conf`
+  only when daemon enablement changes on that router.
 - Never write `frr version`: the version is a fact about the user's machine that the request
   does not give, and the wrong one changes defaults silently.
 - A comment starts with `!`, never with `#`, and takes a line of its own: FRR rejects a `!`
@@ -92,9 +98,9 @@ used here.
   BGP community-list or the `bfd` block with its profiles, then static routes, then `vrf`
   blocks, then interfaces, then the routing protocol blocks. Every object then comes before the
   block that references it.
-- One block per object: an interface, a `vrf` or a `router` block appears once and carries
-  the lines of every pack that has lines in it. One `interface eth1` holds its OSPF and BFD
-  lines together; one `router bgp` holds every address-family inside it.
+- One block per object: an interface, a `vrf` or a `router` block appears once per `frr.conf` and
+  carries the lines of every pack that has lines in it. One `interface eth1` holds its OSPF and BFD
+  lines together; one `router bgp` (per VRF) holds every address-family inside it.
 - This body writes the headers of the blocks packs share, whenever a pack has a line inside
   them: `interface <name>` … `exit`, `interface <name> vrf <vrf>` for an interface in a VRF,
   and `vrf <name>` … `exit-vrf`. Inside an interface the addresses come first, then the lines
@@ -170,3 +176,20 @@ block it concerns. Write one:
 - for each technology built without a pack, above its first block:
   `! WARNING: no pack covers <technology>; built from the retrieved FRR documentation only`;
 - for each case a pack's syntax or doctrine names.
+
+## Documentation (`README.md`)
+
+Every build must also produce a `README.md` (in the user's language) explaining how to use the
+generated file(s):
+
+- **Generated files**: list every emitted file and which router/role it targets (using a table or
+  bullet list when multiple devices are configured).
+- **Installation**: target path on each router (`/etc/frr/frr.conf`, and `/etc/frr/daemons` /
+  `/etc/frr/vtysh.conf` when emitted) and required permissions/daemons.
+- **Validation and apply**: exact human-run commands using `frr-reload.py --test` before
+  `frr-reload.py --reload` (and daemon restart warning whenever `daemons` or `vtysh.conf` changed).
+- **Verification**: `show` commands appropriate to the configured protocol(s) and actual peers,
+  prefixes, areas, or profiles.
+- **Rollback**: how to revert safely and the operational impact.
+- **Manual steps, warnings, and assumptions**: omitted secrets to configure directly on the router,
+  warnings carried in the files, and any assumptions or degraded-validation risks.

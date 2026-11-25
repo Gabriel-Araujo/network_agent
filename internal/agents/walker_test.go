@@ -2,8 +2,11 @@ package agents
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,6 +16,7 @@ import (
 	"github.com/Gabriel-Araujo/network_agent/internal/config"
 	"github.com/Gabriel-Araujo/network_agent/internal/frr/container"
 	"github.com/Gabriel-Araujo/network_agent/internal/frr/validate"
+	"github.com/Gabriel-Araujo/network_agent/internal/history"
 	"github.com/openai/openai-go/v3/packages/respjson"
 	"github.com/openai/openai-go/v3/responses"
 )
@@ -21,8 +25,8 @@ const (
 	testBriefComplete = `{
   "objective": "Configure eBGP on R1-EDGE with Upstream-ISP to advertise 203.0.113.0/24",
   "devices": [
-    {"label": "R1-EDGE", "role": "edge router", "platform": "FRR", "daemons": ["zebra", "bgpd"]},
-    {"label": "Upstream-ISP", "role": "upstream peer", "platform": "unknown", "daemons": []}
+    {"label": "R1-EDGE", "role": "edge router", "platform": "FRR", "managed": true, "daemons": ["zebra", "bgpd"]},
+    {"label": "Upstream-ISP", "role": "upstream peer", "platform": "unknown", "managed": false, "daemons": []}
   ],
   "sessions": [
     {"from": "R1-EDGE", "to": "Upstream-ISP", "type": "eBGP", "interface": "eth0"}
@@ -41,8 +45,8 @@ const (
 	testBriefIncomplete = `{
   "objective": "Configure eBGP on R1-EDGE with Upstream-ISP to advertise 203.0.113.0/24",
   "devices": [
-    {"label": "R1-EDGE", "role": "edge router", "platform": "FRR", "daemons": ["zebra", "bgpd"]},
-    {"label": "Upstream-ISP", "role": "upstream peer", "platform": "unknown", "daemons": []}
+    {"label": "R1-EDGE", "role": "edge router", "platform": "FRR", "managed": true, "daemons": ["zebra", "bgpd"]},
+    {"label": "Upstream-ISP", "role": "upstream peer", "platform": "unknown", "managed": false, "daemons": []}
   ],
   "sessions": [
     {"from": "R1-EDGE", "to": "Upstream-ISP", "type": "eBGP"}
@@ -62,7 +66,7 @@ Qual é o router-id do R1-EDGE?
 why: necessário em 04-render para bgp router-id.`
 
 	testPlanClean = `## Files touched
-Apenas frr.conf.
+- ` + "`frr.conf`" + ` — configuração eBGP do roteador R1-EDGE.
 
 ## Daemons
 zebra e bgpd.
@@ -85,7 +89,7 @@ Restaurar frr.conf anterior e executar hot reload sem reiniciar daemons.
 ASSUMPTION: FRR version unknown.`
 
 	testPlanRegression = `## Files touched
-Apenas frr.conf.
+- ` + "`frr.conf`" + ` — configuração eBGP do roteador R1-EDGE.
 
 ## Daemons
 zebra e bgpd.
@@ -164,6 +168,27 @@ ASSUMPTIONS:
 
 RISKS:
 - 02-evidence degradado (sem consulta RAG) e 05-validate degradado (passe estático apenas) quando aplicável.`
+
+	testReadmeValid = `# Guia de Uso — R1-EDGE
+
+## Arquivos
+- ` + "`frr.conf`" + ` -> ` + "`/etc/frr/frr.conf`" + `
+
+## Aplicação e Verificação
+` + "```bash" + `
+frr-reload.py --test /etc/frr/frr.conf
+frr-reload.py --reload /etc/frr/frr.conf
+vtysh -c "show bgp summary"
+` + "```" + `
+
+## Rollback
+Restaurar o backup de /etc/frr/frr.conf e executar frr-reload.py --reload.`
+
+	testReadmeDegraded = testReadmeValid + `
+
+## Limitações de verificação
+- 02-evidence degradado (sem consulta RAG).
+- 05-validate degradado (validação estática apenas).`
 )
 
 func makeUsage(in, out int64) responses.ResponseUsage {
@@ -258,7 +283,7 @@ func TestWalkerHappyPathWithoutQuestions(t *testing.T) {
 			}, nil
 		case strings.Contains(sys, "# Review"):
 			return StageLLMResponse{
-				Text:  wrapArtifacts(map[string]string{"review.md": testReviewValid}),
+				Text:  wrapArtifacts(map[string]string{"review.md": testReviewValid, "README.md": testReadmeValid}),
 				Usage: makeUsage(2100, 300),
 			}, nil
 		default:
@@ -433,7 +458,7 @@ func TestWalkerPlanManualEditAndChatRevision(t *testing.T) {
 			planCalls++
 			if planCalls == 2 {
 				reviseUserPrompt = usr
-				revised := strings.ReplaceAll(testPlanClean, "Apenas frr.conf.", "frr.conf (revisado via chat).")
+				revised := strings.ReplaceAll(testPlanClean, "configuração eBGP do roteador R1-EDGE.", "configuração eBGP do roteador R1-EDGE (revisado via chat).")
 				return StageLLMResponse{
 					Text: wrapArtifacts(map[string]string{"plan.md": revised, "example.md": testExampleValid}),
 				}, nil
@@ -449,7 +474,7 @@ func TestWalkerPlanManualEditAndChatRevision(t *testing.T) {
 			}, nil
 		case strings.Contains(sys, "# Review"):
 			return StageLLMResponse{
-				Text: wrapArtifacts(map[string]string{"review.md": testReviewValid}),
+				Text: wrapArtifacts(map[string]string{"review.md": testReviewValid, "README.md": testReadmeValid}),
 			}, nil
 		default:
 			return StageLLMResponse{}, fmt.Errorf("stage inesperado")
@@ -489,7 +514,7 @@ func TestWalkerPlanManualEditAndChatRevision(t *testing.T) {
 	}
 
 	// 2. Edição humana direta de plan.md e example.md no disco antes da aprovação.
-	editedPlan := strings.ReplaceAll(testPlanClean, "Apenas frr.conf.", "frr.conf EDITADO-PELO-HUMANO.")
+	editedPlan := strings.ReplaceAll(testPlanClean, "Cabeçalho do roteador R1-EDGE", "Cabeçalho EDITADO-PELO-HUMANO do roteador R1-EDGE")
 	if _, err := run.WriteArtifact(StagePlan, "plan.md", []byte(editedPlan)); err != nil {
 		t.Fatalf("WriteArtifact(plan.md): %v", err)
 	}
@@ -631,7 +656,7 @@ func TestWalkerFormatRetryRecoversAndExhausts(t *testing.T) {
 						t.Errorf("prompt corretivo não trouxe erro de auditoria: %s", lastUser)
 					}
 					return StageLLMResponse{
-						Text:  wrapArtifacts(map[string]string{"brief.json": testBriefComplete, "questions.md": testQuestionsMD}),
+						Text:  wrapArtifacts(map[string]string{"brief.json": testBriefIncomplete, "questions.md": testQuestionsMD}),
 						Usage: makeUsage(900, 120),
 					}, nil
 				}
@@ -709,7 +734,7 @@ func TestWalkerRenderValidateRetryLoopFixesOnSecondPass(t *testing.T) {
 			secondRenderUserPrompt = usr
 			return StageLLMResponse{Text: wrapArtifacts(map[string]string{"frr.conf": testFRRClean})}, nil
 		case strings.Contains(sys, "# Review"):
-			return StageLLMResponse{Text: wrapArtifacts(map[string]string{"review.md": testReviewValid})}, nil
+			return StageLLMResponse{Text: wrapArtifacts(map[string]string{"review.md": testReviewValid, "README.md": testReadmeValid})}, nil
 		default:
 			return StageLLMResponse{}, fmt.Errorf("inesperado")
 		}
@@ -742,8 +767,8 @@ func TestWalkerRenderValidateRetryLoopFixesOnSecondPass(t *testing.T) {
 	if res.State.RenderRetries != 1 {
 		t.Errorf("RenderRetries = %d, want 1", res.State.RenderRetries)
 	}
-	// Verifica que Retry only injetou ../04-render/ anterior e findings[] de report.json.
-	for _, want := range []string{"Retry only: ../04-render/", "MISSING-OUT", "static.dangling_ref"} {
+	// Verifica que Retry only injetou artefatos anteriores do dispositivo alvo e findings[] de report.json.
+	for _, want := range []string{"Retry only: previous artifacts for this target device", "MISSING-OUT", "static.dangling_ref"} {
 		if !strings.Contains(secondRenderUserPrompt, want) {
 			t.Errorf("2ª passagem de 04-render não recebeu %q no UserPrompt", want)
 		}
@@ -772,7 +797,7 @@ func TestWalkerRenderValidateStopsAfterThirdFailureAndResetsAfterPlanRevise(t *t
 			return StageLLMResponse{Text: wrapArtifacts(map[string]string{"frr.conf": testFRRClean})}, nil
 		case strings.Contains(sys, "# Review"):
 			reviewCalled = true
-			return StageLLMResponse{Text: wrapArtifacts(map[string]string{"review.md": testReviewValid})}, nil
+			return StageLLMResponse{Text: wrapArtifacts(map[string]string{"review.md": testReviewValid, "README.md": testReadmeValid})}, nil
 		default:
 			return StageLLMResponse{}, fmt.Errorf("inesperado")
 		}
@@ -860,7 +885,7 @@ func TestWalkerPropagatesEvidenceAndValidateDegradationWarningsAndUsage(t *testi
 		case strings.Contains(sys, "# Review"):
 			reviewUserPrompt = usr
 			return StageLLMResponse{
-				Text:  wrapArtifacts(map[string]string{"review.md": testReviewValid}),
+				Text:  wrapArtifacts(map[string]string{"review.md": testReviewValid, "README.md": testReadmeDegraded}),
 				Usage: makeUsage(1900, 250),
 			}, nil
 		default:
@@ -981,4 +1006,989 @@ func TestWalkerContextCancellationAndCancelAction(t *testing.T) {
 			t.Fatalf("status = %q, want cancelled", cRes.Status)
 		}
 	})
+}
+
+func TestWalkerPreservesConversationAndMultiRoundIntentHistory(t *testing.T) {
+	ag, run := setupRealBuilderEnv(t)
+
+	var intentTurns []string
+	var planTurns []string
+	intentCalls := 0
+	planCalls := 0
+
+	llm := func(_ context.Context, msgs []StageMessage) (StageLLMResponse, error) {
+		sys := msgs[0].Content
+		usr := msgs[1].Content
+		switch {
+		case strings.Contains(sys, "# Intent"):
+			intentCalls++
+			intentTurns = append(intentTurns, usr)
+			switch intentCalls {
+			case 1:
+				return StageLLMResponse{
+					Text: wrapArtifacts(map[string]string{
+						"brief.json":   testBriefIncomplete,
+						"questions.md": "Qual o AS e o IP do peer Upstream-ISP?\nwhy: necessário em 04-render.",
+					}),
+					Usage: makeUsage(300, 60),
+				}, nil
+			case 2:
+				return StageLLMResponse{
+					Text: wrapArtifacts(map[string]string{
+						"brief.json":   testBriefIncomplete,
+						"questions.md": "Qual o router-id do R1-EDGE?\nwhy: necessário em 04-render.",
+					}),
+					Usage: makeUsage(400, 60),
+				}, nil
+			default:
+				return StageLLMResponse{
+					Text: wrapArtifacts(map[string]string{
+						"brief.json":   testBriefComplete,
+						"questions.md": "",
+					}),
+					Usage: makeUsage(450, 60),
+				}, nil
+			}
+		case strings.Contains(sys, "# Plan"):
+			planCalls++
+			planTurns = append(planTurns, usr)
+			return StageLLMResponse{
+				Text: wrapArtifacts(map[string]string{
+					"plan.md":    testPlanClean,
+					"example.md": testExampleValid,
+				}),
+				Usage: makeUsage(600, 100),
+			}, nil
+		default:
+			return StageLLMResponse{}, fmt.Errorf("stage inesperado")
+		}
+	}
+
+	w, err := NewWalker(WalkerConfig{
+		Agent:     ag,
+		Run:       run,
+		LLM:       llm,
+		Retriever: fakeRetrieverOK(),
+	})
+	if err != nil {
+		t.Fatalf("NewWalker: %v", err)
+	}
+
+	convHistory := "User: Tenho o roteador R1-EDGE no AS 65100 anunciando 203.0.113.0/24.\n\nAssistant: Certo, posso gerar a configuração quando quiser."
+	res1, err := w.Start(context.Background(), StartRequest{
+		ConversationID:      "conv-hist",
+		Tech:                "bgp",
+		Request:             "Gere a configuração BGP para o R1-EDGE.",
+		ConversationContext: convHistory,
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if res1.Status != RunStatusAwaitingAnswers {
+		t.Fatalf("status = %q, want awaiting_answers", res1.Status)
+	}
+	if !strings.Contains(intentTurns[0], "R1-EDGE no AS 65100") || !strings.Contains(intentTurns[0], "203.0.113.0/24") {
+		t.Errorf("01-intent inicial não recebeu ConversationContext: %s", intentTurns[0])
+	}
+
+	// Rodada 1 de respostas (ainda falta router-id).
+	res2, err := w.Resume(context.Background(), ResumeRequest{
+		Action:  ResumeActionAnswer,
+		Message: "O peer Upstream-ISP está no AS 65200 e IP 198.51.100.2.",
+	})
+	if err != nil {
+		t.Fatalf("Resume 1: %v", err)
+	}
+	if res2.Status != RunStatusAwaitingAnswers {
+		t.Fatalf("status = %q, want awaiting_answers", res2.Status)
+	}
+
+	// Rodada 2 de respostas: deve receber ConversationContext + OriginalRequest + Rodada 1 + Rodada 2.
+	res3, err := w.Resume(context.Background(), ResumeRequest{
+		Action:  ResumeActionAnswer,
+		Message: "Router-id 10.255.0.1.",
+	})
+	if err != nil {
+		t.Fatalf("Resume 2: %v", err)
+	}
+	if res3.Status != RunStatusAwaitingApproval {
+		t.Fatalf("status = %q, want awaiting_approval", res3.Status)
+	}
+	for _, want := range []string{
+		"R1-EDGE no AS 65100",
+		"Gere a configuração BGP para o R1-EDGE.",
+		"AS 65200 e IP 198.51.100.2",
+		"Router-id 10.255.0.1.",
+	} {
+		if !strings.Contains(intentTurns[2], want) {
+			t.Errorf("01-intent rodada 2 perdeu %q:\n%s", want, intentTurns[2])
+		}
+	}
+
+	// Duas revisões seguidas no 03-plan: a 2ª revisão deve preservar a 1ª revisão e respostas do 01-intent.
+	if _, err := w.Resume(context.Background(), ResumeRequest{
+		Action:  ResumeActionRevise,
+		Message: "Adicione comentário explicando o ASN.",
+	}); err != nil {
+		t.Fatalf("Revise 1: %v", err)
+	}
+	if _, err := w.Resume(context.Background(), ResumeRequest{
+		Action:  ResumeActionRevise,
+		Message: "Use soft-reconfiguration inbound.",
+	}); err != nil {
+		t.Fatalf("Revise 2: %v", err)
+	}
+	if len(planTurns) != 3 {
+		t.Fatalf("planTurns = %d, want 3", len(planTurns))
+	}
+	for _, want := range []string{
+		"R1-EDGE no AS 65100",
+		"AS 65200 e IP 198.51.100.2",
+		"Adicione comentário explicando o ASN.",
+		"Use soft-reconfiguration inbound.",
+	} {
+		if !strings.Contains(planTurns[2], want) {
+			t.Errorf("03-plan 2ª revisão perdeu %q:\n%s", want, planTurns[2])
+		}
+	}
+
+	// Estado persistido em run.json guarda o histórico acumulado.
+	st, err := run.LoadState()
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	if st.ConversationContext != convHistory || len(st.IntentHistory) != 2 || len(st.RevisionHistory) != 2 {
+		t.Errorf("RunState histórico incompleto: convCtx=%q intent=%d rev=%d",
+			st.ConversationContext, len(st.IntentHistory), len(st.RevisionHistory))
+	}
+}
+
+const (
+	testMulti6Brief = `{
+  "objective": "Configure 6-router BGP datacenter topology in AS 65001 with 2 external transits",
+  "devices": [
+    {"label": "RR1", "role": "route reflector", "platform": "FRR", "managed": true, "daemons": ["zebra", "bgpd", "bfdd"]},
+    {"label": "RR2", "role": "route reflector", "platform": "FRR", "managed": true, "daemons": ["zebra", "bgpd", "bfdd"]},
+    {"label": "LEAF1", "role": "leaf", "platform": "FRR", "managed": true, "daemons": ["zebra", "bgpd"]},
+    {"label": "LEAF2", "role": "leaf", "platform": "FRR", "managed": true, "daemons": ["zebra", "bgpd"]},
+    {"label": "LEAF3", "role": "leaf", "platform": "FRR", "managed": true, "daemons": ["zebra", "bgpd"]},
+    {"label": "LEAF4", "role": "leaf", "platform": "FRR", "managed": true, "daemons": ["zebra", "bgpd"]},
+    {"label": "Transit-A", "role": "external transit", "platform": "unknown", "managed": false, "daemons": []},
+    {"label": "Transit-B", "role": "external transit", "platform": "unknown", "managed": false, "daemons": []}
+  ],
+  "sessions": [
+    {"from": "RR1", "to": "LEAF1", "type": "iBGP"},
+    {"from": "RR1", "to": "Transit-A", "type": "eBGP"}
+  ],
+  "known_facts": ["AS 65001"],
+  "assumptions": ["FRR version unknown"]
+}`
+
+	testMulti6Plan = `## Files touched
+- ` + "`rr1/frr.conf`" + ` — configuração BGP/BFD do RR1.
+- ` + "`rr1/daemons`" + ` — habilita bgpd e bfdd no RR1.
+- ` + "`rr2/frr.conf`" + ` — configuração BGP/BFD do RR2.
+- ` + "`rr2/daemons`" + ` — habilita bgpd e bfdd no RR2.
+- ` + "`leaf1/frr.conf`" + ` — configuração iBGP do LEAF1.
+- ` + "`leaf2/frr.conf`" + ` — configuração iBGP do LEAF2.
+- ` + "`leaf3/frr.conf`" + ` — configuração iBGP do LEAF3.
+- ` + "`leaf4/frr.conf`" + ` — configuração iBGP do LEAF4.
+
+## Daemons
+zebra, bgpd e bfdd (nos RRs).
+
+## Blocks
+### rr1/frr.conf
+- Router-ID 10.0.0.1, AS 65001, RR.
+
+### rr2/frr.conf
+- Router-ID 10.0.0.2, AS 65001, RR.
+
+### leaf1/frr.conf
+- Router-ID 10.0.1.1, AS 65001.
+
+### leaf2/frr.conf
+- Router-ID 10.0.1.2, AS 65001.
+
+### leaf3/frr.conf
+- Router-ID 10.0.1.3, AS 65001.
+
+### leaf4/frr.conf
+- Router-ID 10.0.1.4, AS 65001.
+
+## Security posture
+Sem regressões.
+
+## Performance posture
+BFD nos RRs.
+
+## Rollback
+Restaurar backups.
+
+## Version notes
+ASSUMPTION: FRR version unknown.`
+
+	testMulti6Readme = `# Datacenter AS 65001
+
+## Arquivos
+- ` + "`rr1/frr.conf`" + `
+- ` + "`rr1/daemons`" + `
+- ` + "`rr2/frr.conf`" + `
+- ` + "`rr2/daemons`" + `
+- ` + "`leaf1/frr.conf`" + `
+- ` + "`leaf2/frr.conf`" + `
+- ` + "`leaf3/frr.conf`" + `
+- ` + "`leaf4/frr.conf`" + `
+
+## Operação
+` + "```bash" + `
+frr-reload.py --test /etc/frr/frr.conf
+frr-reload.py --reload /etc/frr/frr.conf
+` + "```"
+
+	testMultiDaemons = "bgpd=yes\nbfdd=yes\n"
+)
+
+func extractTargetSlugFromPrompt(usr string) string {
+	const prefix = "- Target FRR router slug: `"
+	idx := strings.Index(usr, prefix)
+	if idx < 0 {
+		return ""
+	}
+	rest := usr[idx+len(prefix):]
+	end := strings.Index(rest, "`")
+	if end < 0 {
+		return ""
+	}
+	return rest[:end]
+}
+
+func makeMultiDeviceFRR(slug string) string {
+	return fmt.Sprintf(`frr defaults traditional
+hostname %s
+log syslog informational
+!
+router bgp 65001
+ bgp router-id 10.0.0.1
+!
+`, strings.ToUpper(slug))
+}
+
+func TestWalkerMechanismAMultiDeviceSixRoutersAndAuthoritativeCollection(t *testing.T) {
+	ag, run := setupRealBuilderEnv(t)
+
+	var stagesVisited []string
+	var renderSystemPrompts []string
+	var renderedSlugs []string
+
+	llm := func(ctx context.Context, msgs []StageMessage) (StageLLMResponse, error) {
+		sys := msgs[0].Content
+		usr := msgs[1].Content
+		switch {
+		case strings.Contains(sys, "# Intent"):
+			return StageLLMResponse{
+				Text:     wrapArtifacts(map[string]string{"brief.json": testMulti6Brief, "questions.md": ""}),
+				Usage:    makeUsage(1000, 100),
+				Thinking: []history.ThinkingSession{{Label: stageLabelFromContext(ctx), Content: "intent"}},
+			}, nil
+		case strings.Contains(sys, "# Plan"):
+			return StageLLMResponse{
+				Text:     wrapArtifacts(map[string]string{"plan.md": testMulti6Plan, "example.md": testExampleValid}),
+				Usage:    makeUsage(2000, 200),
+				Thinking: []history.ThinkingSession{{Label: stageLabelFromContext(ctx), Content: "plan"}},
+			}, nil
+		case strings.Contains(sys, "# Render"):
+			slug := extractTargetSlugFromPrompt(usr)
+			renderedSlugs = append(renderedSlugs, slug)
+			renderSystemPrompts = append(renderSystemPrompts, sys)
+			files := map[string]string{"frr.conf": makeMultiDeviceFRR(slug)}
+			if slug == "rr1" || slug == "rr2" {
+				files["daemons"] = testMultiDaemons
+			}
+			// Simula tolerância <own-slug>/ no rr2 para cobrir o caminho no Walker.
+			if slug == "rr2" {
+				files = map[string]string{
+					"rr2/frr.conf": makeMultiDeviceFRR(slug),
+					"rr2/daemons":  testMultiDaemons,
+				}
+			}
+			return StageLLMResponse{
+				Text:     wrapArtifacts(files),
+				Usage:    makeUsage(1500, 150),
+				Thinking: []history.ThinkingSession{{Label: stageLabelFromContext(ctx), Content: "render " + slug}},
+			}, nil
+		case strings.Contains(sys, "# Review"):
+			// Injeta arquivo órfão em 04-render/ para provar coleta autoritativa.
+			renderDir, _ := run.StageDir(StageRender)
+			_ = os.WriteFile(filepath.Join(renderDir, "stray.conf"), []byte("junk"), 0o644)
+			return StageLLMResponse{
+				Text:     wrapArtifacts(map[string]string{"review.md": testReviewValid, "README.md": testMulti6Readme}),
+				Usage:    makeUsage(1800, 180),
+				Thinking: []history.ThinkingSession{{Label: stageLabelFromContext(ctx), Content: "review"}},
+			}, nil
+		default:
+			return StageLLMResponse{}, fmt.Errorf("prompt inesperado")
+		}
+	}
+
+	w, err := NewWalker(WalkerConfig{
+		Agent:           ag,
+		Run:             run,
+		LLM:             llm,
+		Retriever:       fakeRetrieverOK(),
+		DaemonValidator: fakeDaemonOK(),
+		OnStage:         func(name string) { stagesVisited = append(stagesVisited, name) },
+	})
+	if err != nil {
+		t.Fatalf("NewWalker: %v", err)
+	}
+
+	if _, err := w.Start(context.Background(), StartRequest{Tech: "bgp", Request: "DC 6 roteadores"}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	res, err := w.Resume(context.Background(), ResumeRequest{Action: ResumeActionApprove})
+	if err != nil {
+		t.Fatalf("Resume(approve): %v", err)
+	}
+	if res.Status != RunStatusCompleted {
+		t.Fatalf("status = %q, want completed", res.Status)
+	}
+
+	wantSlugs := []string{"rr1", "rr2", "leaf1", "leaf2", "leaf3", "leaf4"}
+	if !slices.Equal(renderedSlugs, wantSlugs) {
+		t.Errorf("renderedSlugs = %v, want %v", renderedSlugs, wantSlugs)
+	}
+	for i := 1; i < len(renderSystemPrompts); i++ {
+		if renderSystemPrompts[i] != renderSystemPrompts[0] {
+			t.Errorf("SystemPrompt divergiu entre dispositivo 0 e %d", i)
+		}
+	}
+
+	wantOnStage := []string{
+		StageIntent, StageEvidence, StagePlan,
+		"04-render — rr1, 1/6",
+		"04-render — rr2, 2/6",
+		"04-render — leaf1, 3/6",
+		"04-render — leaf2, 4/6",
+		"04-render — leaf3, 5/6",
+		"04-render — leaf4, 6/6",
+		StageValidate, StageReview,
+	}
+	if !slices.Equal(stagesVisited, wantOnStage) {
+		t.Errorf("OnStage = %v, want %v", stagesVisited, wantOnStage)
+	}
+
+	wantLabels := []string{
+		"04-render (rr1)", "04-render (rr2)", "04-render (leaf1)",
+		"04-render (leaf2)", "04-render (leaf3)", "04-render (leaf4)",
+		StageReview,
+	}
+	var gotLabels []string
+	for _, ts := range res.Thinking {
+		gotLabels = append(gotLabels, ts.Label)
+	}
+	if !slices.Equal(gotLabels, wantLabels) {
+		t.Errorf("Thinking labels = %v, want %v", gotLabels, wantLabels)
+	}
+
+	wantOrder := []string{
+		"rr1/frr.conf", "rr1/daemons",
+		"rr2/frr.conf", "rr2/daemons",
+		"leaf1/frr.conf", "leaf2/frr.conf", "leaf3/frr.conf", "leaf4/frr.conf",
+		"README.md",
+	}
+	if !slices.Equal(res.RenderedOrder, wantOrder) {
+		t.Errorf("RenderedOrder = %v, want %v", res.RenderedOrder, wantOrder)
+	}
+	if _, hasStray := res.RenderedFiles["stray.conf"]; hasStray {
+		t.Errorf("coleta autoritativa não deveria incluir stray.conf")
+	}
+	if len(res.RenderedFiles) != len(wantOrder) {
+		t.Errorf("len(RenderedFiles) = %d, want %d", len(res.RenderedFiles), len(wantOrder))
+	}
+}
+
+func TestWalkerSlidingWindowCapsMessagesAtFour(t *testing.T) {
+	ag, run := setupRealBuilderEnv(t)
+
+	var intentMsgCounts []int
+	var renderMsgCounts []int
+
+	llm := func(_ context.Context, msgs []StageMessage) (StageLLMResponse, error) {
+		sys := msgs[0].Content
+		switch {
+		case strings.Contains(sys, "# Intent"):
+			intentMsgCounts = append(intentMsgCounts, len(msgs))
+			if len(intentMsgCounts) < 3 {
+				return StageLLMResponse{Text: "sem envelope"}, nil
+			}
+			return StageLLMResponse{Text: wrapArtifacts(map[string]string{"brief.json": testBriefComplete, "questions.md": ""})}, nil
+		case strings.Contains(sys, "# Plan"):
+			return StageLLMResponse{Text: wrapArtifacts(map[string]string{"plan.md": testPlanClean, "example.md": testExampleValid})}, nil
+		case strings.Contains(sys, "# Render"):
+			renderMsgCounts = append(renderMsgCounts, len(msgs))
+			if len(renderMsgCounts) < 3 {
+				return StageLLMResponse{Text: "sem envelope no render"}, nil
+			}
+			return StageLLMResponse{Text: wrapArtifacts(map[string]string{"frr.conf": testFRRClean})}, nil
+		case strings.Contains(sys, "# Review"):
+			return StageLLMResponse{Text: wrapArtifacts(map[string]string{"review.md": testReviewValid, "README.md": testReadmeValid})}, nil
+		default:
+			return StageLLMResponse{}, fmt.Errorf("inesperado")
+		}
+	}
+
+	w, err := NewWalker(WalkerConfig{
+		Agent:           ag,
+		Run:             run,
+		LLM:             llm,
+		Retriever:       fakeRetrieverOK(),
+		DaemonValidator: fakeDaemonOK(),
+	})
+	if err != nil {
+		t.Fatalf("NewWalker: %v", err)
+	}
+
+	if _, err := w.Start(context.Background(), StartRequest{Tech: "bgp", Request: "eBGP"}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if _, err := w.Resume(context.Background(), ResumeRequest{Action: ResumeActionApprove}); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+
+	wantCounts := []int{2, 4, 4}
+	if !slices.Equal(intentMsgCounts, wantCounts) {
+		t.Errorf("executeLLMStage sliding window counts = %v, want %v", intentMsgCounts, wantCounts)
+	}
+	if !slices.Equal(renderMsgCounts, wantCounts) {
+		t.Errorf("executeRenderDevice sliding window counts = %v, want %v", renderMsgCounts, wantCounts)
+	}
+}
+
+func TestWalkerSurgicalRetryAndGlobalFallback(t *testing.T) {
+	t.Run("re-renderiza apenas dispositivo com SeverityError e ignora warning-only", func(t *testing.T) {
+		ag, run := setupRealBuilderEnv(t)
+
+		renderCounts := map[string]int{}
+		var leaf2RetryPrompt string
+		var onStageEvents []string
+		validatePassNum := 0
+
+		llm := func(_ context.Context, msgs []StageMessage) (StageLLMResponse, error) {
+			sys := msgs[0].Content
+			usr := msgs[1].Content
+			switch {
+			case strings.Contains(sys, "# Intent"):
+				return StageLLMResponse{Text: wrapArtifacts(map[string]string{"brief.json": testMulti6Brief, "questions.md": ""})}, nil
+			case strings.Contains(sys, "# Plan"):
+				return StageLLMResponse{Text: wrapArtifacts(map[string]string{"plan.md": testMulti6Plan, "example.md": testExampleValid})}, nil
+			case strings.Contains(sys, "# Render"):
+				slug := extractTargetSlugFromPrompt(usr)
+				renderCounts[slug]++
+				if slug == "leaf2" && renderCounts[slug] == 2 {
+					leaf2RetryPrompt = usr
+				}
+				files := map[string]string{"frr.conf": makeMultiDeviceFRR(slug)}
+				if slug == "rr1" || slug == "rr2" {
+					files["daemons"] = testMultiDaemons
+				}
+				return StageLLMResponse{Text: wrapArtifacts(files)}, nil
+			case strings.Contains(sys, "# Review"):
+				return StageLLMResponse{Text: wrapArtifacts(map[string]string{"review.md": testReviewValid, "README.md": testMulti6Readme})}, nil
+			default:
+				return StageLLMResponse{}, fmt.Errorf("inesperado")
+			}
+		}
+
+		valRunner := func(_ context.Context, r *RunStore, _ ValidateOptions) (*ValidateOutcome, error) {
+			validatePassNum++
+			if validatePassNum == 1 {
+				rep := ValidationReport{
+					Pass: false,
+					Mode: ValidateModeStatic,
+					Findings: []validate.Finding{
+						{Severity: validate.SeverityWarning, File: "leaf1/frr.conf", Rule: "warn.only", Message: "aviso inofensivo"},
+						{Severity: validate.SeverityError, File: "leaf2/frr.conf", Rule: "static.bad", Message: "erro no leaf2"},
+					},
+				}
+				raw, _ := jsonMarshalHelper(rep)
+				_, _ = r.WriteArtifact(StageValidate, "report.json", raw)
+				return &ValidateOutcome{Report: rep}, nil
+			}
+			rep := ValidationReport{Pass: true, Mode: ValidateModeStatic}
+			raw, _ := jsonMarshalHelper(rep)
+			_, _ = r.WriteArtifact(StageValidate, "report.json", raw)
+			return &ValidateOutcome{Report: rep}, nil
+		}
+
+		w, err := NewWalker(WalkerConfig{
+			Agent:          ag,
+			Run:            run,
+			LLM:            llm,
+			Retriever:      fakeRetrieverOK(),
+			ValidateRunner: valRunner,
+			OnStage:        func(name string) { onStageEvents = append(onStageEvents, name) },
+		})
+		if err != nil {
+			t.Fatalf("NewWalker: %v", err)
+		}
+		if _, err := w.Start(context.Background(), StartRequest{Tech: "bgp", Request: "DC"}); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		res, err := w.Resume(context.Background(), ResumeRequest{Action: ResumeActionApprove})
+		if err != nil {
+			t.Fatalf("Resume: %v", err)
+		}
+		if res.Status != RunStatusCompleted {
+			t.Fatalf("status = %q, want completed", res.Status)
+		}
+		for _, slug := range []string{"rr1", "rr2", "leaf1", "leaf3", "leaf4"} {
+			if renderCounts[slug] != 1 {
+				t.Errorf("dispositivo saudável %q foi renderizado %d vezes, want 1", slug, renderCounts[slug])
+			}
+		}
+		if renderCounts["leaf2"] != 2 {
+			t.Errorf("leaf2 renderCounts = %d, want 2", renderCounts["leaf2"])
+		}
+		if !strings.Contains(leaf2RetryPrompt, "static.bad") || strings.Contains(leaf2RetryPrompt, "warn.only") {
+			t.Errorf("leaf2 retry prompt deveria conter apenas findings de leaf2:\n%s", leaf2RetryPrompt)
+		}
+		if !slices.Contains(onStageEvents, "04-render — leaf2, 1/1") {
+			t.Errorf("OnStage não reportou progresso cirúrgico 1/1 para leaf2: %v", onStageEvents)
+		}
+	})
+
+	t.Run("fallback para todos os dispositivos quando SeverityError tem File vazio", func(t *testing.T) {
+		ag, run := setupRealBuilderEnv(t)
+		renderCounts := map[string]int{}
+		validatePassNum := 0
+
+		llm := func(_ context.Context, msgs []StageMessage) (StageLLMResponse, error) {
+			sys := msgs[0].Content
+			usr := msgs[1].Content
+			switch {
+			case strings.Contains(sys, "# Intent"):
+				return StageLLMResponse{Text: wrapArtifacts(map[string]string{"brief.json": testMulti6Brief, "questions.md": ""})}, nil
+			case strings.Contains(sys, "# Plan"):
+				return StageLLMResponse{Text: wrapArtifacts(map[string]string{"plan.md": testMulti6Plan, "example.md": testExampleValid})}, nil
+			case strings.Contains(sys, "# Render"):
+				slug := extractTargetSlugFromPrompt(usr)
+				renderCounts[slug]++
+				files := map[string]string{"frr.conf": makeMultiDeviceFRR(slug)}
+				if slug == "rr1" || slug == "rr2" {
+					files["daemons"] = testMultiDaemons
+				}
+				return StageLLMResponse{Text: wrapArtifacts(files)}, nil
+			case strings.Contains(sys, "# Review"):
+				return StageLLMResponse{Text: wrapArtifacts(map[string]string{"review.md": testReviewValid, "README.md": testMulti6Readme})}, nil
+			default:
+				return StageLLMResponse{}, fmt.Errorf("inesperado")
+			}
+		}
+
+		valRunner := func(_ context.Context, r *RunStore, _ ValidateOptions) (*ValidateOutcome, error) {
+			validatePassNum++
+			if validatePassNum == 1 {
+				rep := ValidationReport{
+					Pass: false,
+					Mode: ValidateModeStatic,
+					Findings: []validate.Finding{
+						{Severity: validate.SeverityError, File: "", Rule: "daemon.global", Message: "erro global sem arquivo"},
+					},
+				}
+				raw, _ := jsonMarshalHelper(rep)
+				_, _ = r.WriteArtifact(StageValidate, "report.json", raw)
+				return &ValidateOutcome{Report: rep}, nil
+			}
+			rep := ValidationReport{Pass: true, Mode: ValidateModeStatic}
+			raw, _ := jsonMarshalHelper(rep)
+			_, _ = r.WriteArtifact(StageValidate, "report.json", raw)
+			return &ValidateOutcome{Report: rep}, nil
+		}
+
+		w, err := NewWalker(WalkerConfig{
+			Agent:          ag,
+			Run:            run,
+			LLM:            llm,
+			Retriever:      fakeRetrieverOK(),
+			ValidateRunner: valRunner,
+		})
+		if err != nil {
+			t.Fatalf("NewWalker: %v", err)
+		}
+		if _, err := w.Start(context.Background(), StartRequest{Tech: "bgp", Request: "DC"}); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		res, err := w.Resume(context.Background(), ResumeRequest{Action: ResumeActionApprove})
+		if err != nil {
+			t.Fatalf("Resume: %v", err)
+		}
+		if res.Status != RunStatusCompleted {
+			t.Fatalf("status = %q, want completed", res.Status)
+		}
+		for _, slug := range []string{"rr1", "rr2", "leaf1", "leaf2", "leaf3", "leaf4"} {
+			if renderCounts[slug] != 2 {
+				t.Errorf("fallback global deveria re-renderizar %q (2x), obteve %d", slug, renderCounts[slug])
+			}
+		}
+	})
+}
+
+func jsonMarshalHelper(v any) ([]byte, error) {
+	return json.MarshalIndent(v, "", "  ")
+}
+
+func TestWalkerFailedStageMetadataAndResumeActionRetryMatrix(t *testing.T) {
+	// Testa falha + ResumeActionRetry em cada um dos 6 Stages (01..06) e recuperação de running órfão.
+	stagesToFail := []struct {
+		stage    string
+		wantKind StageFailureKind
+	}{
+		{StageIntent, StageFailureLLM},
+		{StageEvidence, StageFailureOperational},
+		{StagePlan, StageFailureFormat},
+		{StageRender, StageFailureAudit},
+		{StageValidate, StageFailureOperational},
+		{StageReview, StageFailureLLM},
+	}
+
+	for _, tc := range stagesToFail {
+		t.Run("falha_e_retry_em_"+tc.stage, func(t *testing.T) {
+			ag, run := setupRealBuilderEnv(t)
+			failOnce := true
+			intentCalls := 0
+			evidenceCalls := 0
+			planCalls := 0
+			renderCalls := 0
+			validateCalls := 0
+			reviewCalls := 0
+
+			llm := func(_ context.Context, msgs []StageMessage) (StageLLMResponse, error) {
+				sys := msgs[0].Content
+				switch {
+				case strings.Contains(sys, "# Intent"):
+					intentCalls++
+					if tc.stage == StageIntent && failOnce {
+						failOnce = false
+						return StageLLMResponse{}, errors.New("provider timeout")
+					}
+					return StageLLMResponse{Text: wrapArtifacts(map[string]string{"brief.json": testBriefComplete, "questions.md": ""})}, nil
+				case strings.Contains(sys, "# Plan"):
+					planCalls++
+					if tc.stage == StagePlan && failOnce {
+						return StageLLMResponse{Text: "sem envelope"}, nil
+					}
+					return StageLLMResponse{Text: wrapArtifacts(map[string]string{"plan.md": testPlanClean, "example.md": testExampleValid})}, nil
+				case strings.Contains(sys, "# Render"):
+					renderCalls++
+					if tc.stage == StageRender && failOnce {
+						// Falha de auditoria (frr version proibido) em todas as tentativas.
+						return StageLLMResponse{Text: wrapArtifacts(map[string]string{"frr.conf": "frr version 9.1\nhostname R1-EDGE\n"})}, nil
+					}
+					return StageLLMResponse{Text: wrapArtifacts(map[string]string{"frr.conf": testFRRClean})}, nil
+				case strings.Contains(sys, "# Review"):
+					reviewCalls++
+					if tc.stage == StageReview && failOnce {
+						failOnce = false
+						return StageLLMResponse{}, errors.New("provider 503")
+					}
+					return StageLLMResponse{Text: wrapArtifacts(map[string]string{"review.md": testReviewValid, "README.md": testReadmeValid})}, nil
+				default:
+					return StageLLMResponse{}, fmt.Errorf("inesperado")
+				}
+			}
+
+			evRunner := func(ctx context.Context, r *RunStore, opts EvidenceOptions) (*EvidenceOutcome, error) {
+				evidenceCalls++
+				if tc.stage == StageEvidence && failOnce {
+					failOnce = false
+					return nil, errors.New("disk full in evidence")
+				}
+				return RunEvidenceStage(ctx, r, opts)
+			}
+
+			valRunner := func(ctx context.Context, r *RunStore, opts ValidateOptions) (*ValidateOutcome, error) {
+				validateCalls++
+				if tc.stage == StageValidate && failOnce {
+					failOnce = false
+					return nil, errors.New("podman crashed")
+				}
+				return RunValidateStage(ctx, r, opts)
+			}
+
+			w, err := NewWalker(WalkerConfig{
+				Agent:           ag,
+				Run:             run,
+				LLM:             llm,
+				Retriever:       fakeRetrieverOK(),
+				DaemonValidator: fakeDaemonOK(),
+				EvidenceRunner:  evRunner,
+				ValidateRunner:  valRunner,
+			})
+			if err != nil {
+				t.Fatalf("NewWalker: %v", err)
+			}
+
+			// Start (pode falhar em 01, 02 ou 03)
+			res1, err := w.Start(context.Background(), StartRequest{Tech: "bgp", Request: "eBGP"})
+			if tc.stage == StageIntent || tc.stage == StageEvidence || tc.stage == StagePlan {
+				var stErr *StageError
+				if !errors.As(err, &stErr) {
+					t.Fatalf("expected *StageError at %s, got %v", tc.stage, err)
+				}
+				if stErr.Stage != tc.stage || stErr.Kind != tc.wantKind || !stErr.Recoverable {
+					t.Errorf("StageError = %+v, want stage=%s kind=%s recoverable=true", stErr, tc.stage, tc.wantKind)
+				}
+				st, _ := run.LoadState()
+				if st.Status != RunStatusFailedStage || st.CurrentStage != tc.stage || st.FailedKind != tc.wantKind || st.LastError == "" {
+					t.Fatalf("persisted state = %+v, want failed_stage at %s", st, tc.stage)
+				}
+
+				failOnce = false
+				resRetry, err := w.Resume(context.Background(), ResumeRequest{Action: ResumeActionRetry})
+				if err != nil {
+					t.Fatalf("Resume(retry) at %s: %v", tc.stage, err)
+				}
+				if resRetry.Status != RunStatusAwaitingApproval || resRetry.Checkpoint != StagePlan {
+					t.Fatalf("after retry at %s: status=%q checkpoint=%q, want awaiting_approval/03-plan", tc.stage, resRetry.Status, resRetry.Checkpoint)
+				}
+				if tc.stage == StageEvidence && intentCalls != 1 {
+					t.Errorf("retry em 02-evidence não deveria reexecutar 01-intent (intentCalls=%d)", intentCalls)
+				}
+				if tc.stage == StagePlan && evidenceCalls != 1 {
+					t.Errorf("retry em 03-plan não deveria reexecutar 02-evidence (evidenceCalls=%d)", evidenceCalls)
+				}
+				// Conclui com approve
+				fin, err := w.Resume(context.Background(), ResumeRequest{Action: ResumeActionApprove})
+				if err != nil || fin.Status != RunStatusCompleted {
+					t.Fatalf("approve after retry failed: status=%v err=%v", fin, err)
+				}
+				return
+			}
+			if err != nil || res1.Status != RunStatusAwaitingApproval {
+				t.Fatalf("Start inesperado: res=%+v err=%v", res1, err)
+			}
+
+			// Approve (falha em 04, 05 ou 06)
+			_, err = w.Resume(context.Background(), ResumeRequest{Action: ResumeActionApprove})
+			var stErr *StageError
+			if !errors.As(err, &stErr) {
+				t.Fatalf("expected *StageError at %s, got %v", tc.stage, err)
+			}
+			if stErr.Stage != tc.stage || stErr.Kind != tc.wantKind || !stErr.Recoverable || !stErr.HasPlan {
+				t.Errorf("StageError = %+v, want stage=%s kind=%s recoverable=true hasPlan=true", stErr, tc.stage, tc.wantKind)
+			}
+			st, _ := run.LoadState()
+			if st.Status != RunStatusFailedStage || st.CurrentStage != tc.stage {
+				t.Fatalf("persisted state = %+v, want failed_stage/%s", st, tc.stage)
+			}
+
+			failOnce = false
+			renderBeforeRetry := renderCalls
+			validateBeforeRetry := validateCalls
+			fin, err := w.Resume(context.Background(), ResumeRequest{Action: ResumeActionRetry})
+			if err != nil || fin.Status != RunStatusCompleted {
+				t.Fatalf("Resume(retry) at %s failed: res=%+v err=%v", tc.stage, fin, err)
+			}
+			if tc.stage == StageValidate && renderCalls != renderBeforeRetry {
+				t.Errorf("retry em 05-validate não deveria re-renderizar 04-render (before=%d after=%d)", renderBeforeRetry, renderCalls)
+			}
+			if tc.stage == StageReview && (renderCalls != renderBeforeRetry || validateCalls != validateBeforeRetry) {
+				t.Errorf("retry em 06-review não deveria re-executar 04-render nem 05-validate (render %d->%d, validate %d->%d)",
+					renderBeforeRetry, renderCalls, validateBeforeRetry, validateCalls)
+			}
+			_ = planCalls
+			_ = reviewCalls
+		})
+	}
+
+	t.Run("recuperação defensiva de status running órfão", func(t *testing.T) {
+		ag, run := setupRealBuilderEnv(t)
+		llm := func(_ context.Context, msgs []StageMessage) (StageLLMResponse, error) {
+			sys := msgs[0].Content
+			switch {
+			case strings.Contains(sys, "# Intent"):
+				return StageLLMResponse{Text: wrapArtifacts(map[string]string{"brief.json": testBriefComplete, "questions.md": ""})}, nil
+			case strings.Contains(sys, "# Plan"):
+				return StageLLMResponse{Text: wrapArtifacts(map[string]string{"plan.md": testPlanClean, "example.md": testExampleValid})}, nil
+			case strings.Contains(sys, "# Render"):
+				return StageLLMResponse{Text: wrapArtifacts(map[string]string{"frr.conf": testFRRClean})}, nil
+			case strings.Contains(sys, "# Review"):
+				return StageLLMResponse{Text: wrapArtifacts(map[string]string{"review.md": testReviewValid, "README.md": testReadmeValid})}, nil
+			default:
+				return StageLLMResponse{}, fmt.Errorf("inesperado")
+			}
+		}
+		w, err := NewWalker(WalkerConfig{Agent: ag, Run: run, LLM: llm, Retriever: fakeRetrieverOK(), DaemonValidator: fakeDaemonOK()})
+		if err != nil {
+			t.Fatalf("NewWalker: %v", err)
+		}
+		if _, err := w.Start(context.Background(), StartRequest{Tech: "bgp", Request: "eBGP"}); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		// Simula crash do processo deixando run.json preso em Status="running" em 04-render.
+		st, _ := run.LoadState()
+		st.Status = RunStatusRunning
+		st.CurrentStage = StageRender
+		st.Checkpoint = ""
+		if err := run.SaveState(&st); err != nil {
+			t.Fatalf("SaveState: %v", err)
+		}
+
+		res, err := w.Resume(context.Background(), ResumeRequest{Action: ResumeActionRetry})
+		if err != nil || res.Status != RunStatusCompleted {
+			t.Fatalf("retomada de running órfão falhou: res=%+v err=%v", res, err)
+		}
+	})
+}
+
+func TestWalkerPartialRenderReuseAndPlanHashReset(t *testing.T) {
+	ag, run := setupRealBuilderEnv(t)
+
+	failLeaf2 := true
+	var callOrder []string
+	var onStageEvents []string
+
+	llm := func(_ context.Context, msgs []StageMessage) (StageLLMResponse, error) {
+		sys := msgs[0].Content
+		usr := msgs[1].Content
+		switch {
+		case strings.Contains(sys, "# Intent"):
+			return StageLLMResponse{Text: wrapArtifacts(map[string]string{"brief.json": testMulti6Brief, "questions.md": ""})}, nil
+		case strings.Contains(sys, "# Plan"):
+			return StageLLMResponse{Text: wrapArtifacts(map[string]string{"plan.md": testMulti6Plan, "example.md": testExampleValid})}, nil
+		case strings.Contains(sys, "# Render"):
+			slug := extractTargetSlugFromPrompt(usr)
+			callOrder = append(callOrder, slug)
+			if slug == "leaf2" && failLeaf2 {
+				return StageLLMResponse{}, errors.New("connection reset on leaf2")
+			}
+			files := map[string]string{"frr.conf": makeMultiDeviceFRR(slug)}
+			if slug == "rr1" || slug == "rr2" {
+				files["daemons"] = testMultiDaemons
+			}
+			return StageLLMResponse{Text: wrapArtifacts(files)}, nil
+		case strings.Contains(sys, "# Review"):
+			return StageLLMResponse{Text: wrapArtifacts(map[string]string{"review.md": testReviewValid, "README.md": testMulti6Readme})}, nil
+		default:
+			return StageLLMResponse{}, fmt.Errorf("inesperado")
+		}
+	}
+
+	w, err := NewWalker(WalkerConfig{
+		Agent:           ag,
+		Run:             run,
+		LLM:             llm,
+		Retriever:       fakeRetrieverOK(),
+		DaemonValidator: fakeDaemonOK(),
+		OnStage:         func(name string) { onStageEvents = append(onStageEvents, name) },
+	})
+	if err != nil {
+		t.Fatalf("NewWalker: %v", err)
+	}
+
+	if _, err := w.Start(context.Background(), StartRequest{Tech: "bgp", Request: "DC"}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	// Falha no 4º dispositivo (leaf2): rr1, rr2 e leaf1 devem ficar preservados.
+	_, err = w.Resume(context.Background(), ResumeRequest{Action: ResumeActionApprove})
+	var stErr *StageError
+	if !errors.As(err, &stErr) || stErr.Stage != StageRender || stErr.Device != "leaf2" || stErr.Kind != StageFailureLLM {
+		t.Fatalf("esperava StageError(04-render/leaf2/llm), obteve %v", err)
+	}
+	st, err := run.LoadState()
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	wantCompleted := []string{"rr1", "rr2", "leaf1"}
+	if st.Status != RunStatusFailedStage || !slices.Equal(st.RenderCompletedDevices, wantCompleted) {
+		t.Fatalf("state após falha no 4º dispositivo: status=%q completed=%v, want %v", st.Status, st.RenderCompletedDevices, wantCompleted)
+	}
+
+	// Cenário A: ResumeActionRetry com plan.md inalterado -> pula rr1, rr2, leaf1 e começa em leaf2 (1/3..3/3).
+	callOrder = nil
+	onStageEvents = nil
+	failLeaf2 = false
+	res, err := w.Resume(context.Background(), ResumeRequest{Action: ResumeActionRetry})
+	if err != nil || res.Status != RunStatusCompleted {
+		t.Fatalf("Resume(retry) parcial falhou: res=%+v err=%v", res, err)
+	}
+	if !slices.Equal(callOrder, []string{"leaf2", "leaf3", "leaf4"}) {
+		t.Errorf("retry parcial deveria chamar apenas leaf2..leaf4, chamou %v", callOrder)
+	}
+	for _, want := range []string{"04-render — leaf2, 1/3", "04-render — leaf3, 2/3", "04-render — leaf4, 3/3"} {
+		if !slices.Contains(onStageEvents, want) {
+			t.Errorf("OnStage faltou %q em %v", want, onStageEvents)
+		}
+	}
+
+	// Cenário B: Re-simula falha em leaf2, altera plan.md -> hash muda e re-renderiza todos os 6 do zero.
+	st, _ = run.LoadState()
+	st.Status = RunStatusFailedStage
+	st.CurrentStage = StageRender
+	st.RenderCompletedDevices = []string{"rr1", "rr2", "leaf1"}
+	if err := run.SaveState(&st); err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+	editedPlan := strings.ReplaceAll(testMulti6Plan, "BFD nos RRs.", "BFD agressivo nos RRs.")
+	if _, err := run.WriteArtifact(StagePlan, "plan.md", []byte(editedPlan)); err != nil {
+		t.Fatalf("WriteArtifact: %v", err)
+	}
+	callOrder = nil
+	res2, err := w.Resume(context.Background(), ResumeRequest{Action: ResumeActionRetry})
+	if err != nil || res2.Status != RunStatusCompleted {
+		t.Fatalf("Resume(retry) com plan.md alterado falhou: res=%+v err=%v", res2, err)
+	}
+	if !slices.Equal(callOrder, []string{"rr1", "rr2", "leaf1", "leaf2", "leaf3", "leaf4"}) {
+		t.Errorf("alteração em plan.md deveria re-renderizar todos os 6 dispositivos, chamou %v", callOrder)
+	}
+}
+
+func TestWalkerRejectsInvalidHumanPlanEditWithoutMutatingCheckpoint(t *testing.T) {
+	ag, run := setupRealBuilderEnv(t)
+	renderCalled := false
+
+	llm := func(_ context.Context, msgs []StageMessage) (StageLLMResponse, error) {
+		sys := msgs[0].Content
+		switch {
+		case strings.Contains(sys, "# Intent"):
+			return StageLLMResponse{Text: wrapArtifacts(map[string]string{"brief.json": testBriefComplete, "questions.md": ""})}, nil
+		case strings.Contains(sys, "# Plan"):
+			return StageLLMResponse{Text: wrapArtifacts(map[string]string{"plan.md": testPlanClean, "example.md": testExampleValid})}, nil
+		case strings.Contains(sys, "# Render"):
+			renderCalled = true
+			return StageLLMResponse{Text: wrapArtifacts(map[string]string{"frr.conf": testFRRClean})}, nil
+		default:
+			return StageLLMResponse{}, fmt.Errorf("inesperado")
+		}
+	}
+
+	w, err := NewWalker(WalkerConfig{Agent: ag, Run: run, LLM: llm, Retriever: fakeRetrieverOK()})
+	if err != nil {
+		t.Fatalf("NewWalker: %v", err)
+	}
+	if _, err := w.Start(context.Background(), StartRequest{Tech: "bgp", Request: "eBGP"}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// Humano corrompe ## Files touched misturando raiz e subdiretório.
+	badPlan := strings.ReplaceAll(testPlanClean, "- `frr.conf` — configuração eBGP do roteador R1-EDGE.", "- `frr.conf` — raiz\n- `rr1/frr.conf` — subdiretório misturado")
+	if _, err := run.WriteArtifact(StagePlan, "plan.md", []byte(badPlan)); err != nil {
+		t.Fatalf("WriteArtifact: %v", err)
+	}
+
+	_, err = w.Resume(context.Background(), ResumeRequest{Action: ResumeActionApprove})
+	if err == nil {
+		t.Fatalf("esperava erro de pré-validação em plan.md inconsistente")
+	}
+	if renderCalled {
+		t.Errorf("04-render não deveria ser chamado com plan.md inválido")
+	}
+	st, err := run.LoadState()
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	if st.Status != RunStatusAwaitingApproval || st.Checkpoint != StagePlan {
+		t.Errorf("pré-validação não deve mutar status/checkpoint: got %q/%q, want awaiting_approval/03-plan", st.Status, st.Checkpoint)
+	}
 }

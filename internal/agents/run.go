@@ -41,7 +41,21 @@ const (
 	RunStatusAwaitingApproval RunStatus = "awaiting_approval"
 	RunStatusCompleted        RunStatus = "completed"
 	RunStatusFailedValidation RunStatus = "failed_validation"
+	RunStatusFailedStage      RunStatus = "failed_stage"
 	RunStatusCancelled        RunStatus = "cancelled"
+)
+
+// StageFailureKind classifica a causa de uma falha recuperável de Stage em
+// run.json e em StageError.
+type StageFailureKind string
+
+const (
+	StageFailureLLM         StageFailureKind = "llm"
+	StageFailureFormat      StageFailureKind = "format"
+	StageFailureAudit       StageFailureKind = "audit"
+	StageFailureOperational StageFailureKind = "operational"
+	StageFailureCanceled    StageFailureKind = "canceled"
+	StageFailureInterrupted StageFailureKind = "interrupted"
 )
 
 // IsActive informa se a Run ainda está em andamento ou aguardando retomada em
@@ -56,19 +70,43 @@ func (s RunStatus) IsPaused() bool {
 	return s == RunStatusAwaitingAnswers || s == RunStatusAwaitingApproval
 }
 
+// IsResumable informa se a Run pode ser retomada na Conversa (Checkpoints,
+// falha de validação, falha recuperável de Stage ou estado running órfão).
+func (s RunStatus) IsResumable() bool {
+	return s == RunStatusAwaitingAnswers ||
+		s == RunStatusAwaitingApproval ||
+		s == RunStatusFailedValidation ||
+		s == RunStatusFailedStage ||
+		s == RunStatusRunning
+}
+
+// IntentTurn registra uma rodada de perguntas e respostas do Stage 01-intent
+// para que múltiplas retomadas nunca percam respostas anteriores.
+type IntentTurn struct {
+	Questions string `json:"questions,omitempty"`
+	Answer    string `json:"answer"`
+}
+
 // RunState é o estado persistido atomicamente em <run-tree>/run.json.
 type RunState struct {
-	RunID           string    `json:"run_id"`
-	ConversationID  string    `json:"conversation_id"`
-	Tech            string    `json:"tech"`
-	Status          RunStatus `json:"status"`
-	CurrentStage    string    `json:"current_stage"`
-	Checkpoint      string    `json:"checkpoint"`
-	RenderRetries   int       `json:"render_retries"`
-	OriginalRequest string    `json:"original_request"`
-	WorkspaceFiles  []string  `json:"workspace_files"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	RunID                  string           `json:"run_id"`
+	ConversationID         string           `json:"conversation_id"`
+	Tech                   string           `json:"tech"`
+	Status                 RunStatus        `json:"status"`
+	CurrentStage           string           `json:"current_stage"`
+	Checkpoint             string           `json:"checkpoint"`
+	RenderRetries          int              `json:"render_retries"`
+	LastError              string           `json:"last_error,omitempty"`
+	FailedKind             StageFailureKind `json:"failed_kind,omitempty"`
+	RenderPlanHash         string           `json:"render_plan_hash,omitempty"`
+	RenderCompletedDevices []string         `json:"render_completed_devices,omitempty"`
+	OriginalRequest        string           `json:"original_request"`
+	ConversationContext    string           `json:"conversation_context,omitempty"`
+	IntentHistory          []IntentTurn     `json:"intent_history,omitempty"`
+	RevisionHistory        []string         `json:"revision_history,omitempty"`
+	WorkspaceFiles         []string         `json:"workspace_files"`
+	CreatedAt              time.Time        `json:"created_at"`
+	UpdatedAt              time.Time        `json:"updated_at"`
 }
 
 // DefaultRunRoot devolve o diretório padrão da Run tree de um Agent sob
@@ -255,14 +293,137 @@ func (s *RunStore) ReplaceStageArtifacts(stage string, artifacts map[string][]by
 		return fmt.Errorf("agents: falha ao limpar artefatos antigos em %s: %w", stageDir, err)
 	}
 	for _, e := range entries {
-		if e.IsDir() || strings.HasSuffix(e.Name(), tmpSuffix) {
+		if strings.HasSuffix(e.Name(), tmpSuffix) {
 			continue
 		}
-		if _, keep := resolved[e.Name()]; keep {
+		entryPath := filepath.Join(stageDir, e.Name())
+		if !e.IsDir() {
+			if _, keep := resolved[e.Name()]; keep {
+				continue
+			}
+			if err := os.Remove(entryPath); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("agents: falha ao remover artefato obsoleto %s/%s: %w", stage, e.Name(), err)
+			}
 			continue
 		}
-		if err := os.Remove(filepath.Join(stageDir, e.Name())); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("agents: falha ao remover artefato obsoleto %s/%s: %w", stage, e.Name(), err)
+
+		subEntries, sErr := os.ReadDir(entryPath)
+		if sErr != nil {
+			if os.IsNotExist(sErr) {
+				continue
+			}
+			return fmt.Errorf("agents: falha ao limpar subdiretório %s: %w", entryPath, sErr)
+		}
+		keptInSub := 0
+		for _, se := range subEntries {
+			if se.IsDir() || strings.HasSuffix(se.Name(), tmpSuffix) {
+				continue
+			}
+			rel := e.Name() + "/" + se.Name()
+			if _, keep := resolved[rel]; keep {
+				keptInSub++
+				continue
+			}
+			if err := os.Remove(filepath.Join(entryPath, se.Name())); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("agents: falha ao remover artefato obsoleto %s/%s: %w", stage, rel, err)
+			}
+		}
+		if keptInSub == 0 {
+			_ = os.Remove(entryPath)
+		}
+	}
+	return nil
+}
+
+// ClearStage remove o diretório completo de um Stage dentro da Run tree (se
+// existir), eliminando resíduos de execuções anteriores.
+func (s *RunStore) ClearStage(stage string) error {
+	stageDir, err := s.StageDir(stage)
+	if err != nil {
+		return err
+	}
+
+	s.mux.Lock()
+	defer s.mux.Unlock()
+
+	if err := os.RemoveAll(stageDir); err != nil {
+		return fmt.Errorf("agents: falha ao limpar stage %s: %w", stage, err)
+	}
+	return nil
+}
+
+// WriteStageFiles valida todos os caminhos antes de gravar e escreve
+// atomicamente apenas o subconjunto `files` na pasta do Stage, sem apagar os
+// demais arquivos do Stage. Em caso de erro de I/O no meio da chamada, remove
+// apenas os arquivos recém-gravados nesta chamada (limpeza best-effort do
+// dispositivo atual, preservando dispositivos já gravados).
+func (s *RunStore) WriteStageFiles(stage string, files map[string][]byte) error {
+	stageDir, err := s.StageDir(stage)
+	if err != nil {
+		return err
+	}
+
+	names := make([]string, 0, len(files))
+	resolved := make(map[string]string, len(files))
+	for name := range files {
+		p, aErr := s.artifactPath(stage, name)
+		if aErr != nil {
+			return aErr
+		}
+		names = append(names, name)
+		resolved[name] = p
+	}
+	slices.Sort(names)
+
+	s.mux.Lock()
+	defer s.mux.Unlock()
+
+	written := make([]string, 0, len(names))
+	for _, name := range names {
+		dst := resolved[name]
+		if err := writeFileAtomic(dst, files[name]); err != nil {
+			for i := len(written) - 1; i >= 0; i-- {
+				p := written[i]
+				_ = os.Remove(p)
+				dir := filepath.Dir(p)
+				if dir != stageDir {
+					_ = os.Remove(dir)
+				}
+			}
+			return err
+		}
+		written = append(written, dst)
+	}
+	return nil
+}
+
+// RemoveStageFiles remove um subconjunto específico de arquivos de um Stage e
+// tenta remover o subdiretório `<slug>/` se ficar vazio.
+func (s *RunStore) RemoveStageFiles(stage string, names []string) error {
+	stageDir, err := s.StageDir(stage)
+	if err != nil {
+		return err
+	}
+
+	resolved := make([]string, 0, len(names))
+	for _, name := range names {
+		p, aErr := s.artifactPath(stage, name)
+		if aErr != nil {
+			return aErr
+		}
+		resolved = append(resolved, p)
+	}
+
+	s.mux.Lock()
+	defer s.mux.Unlock()
+
+	for _, p := range resolved {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("agents: falha ao remover %s: %w", p, err)
+		}
+		dir := filepath.Dir(p)
+		if dir != stageDir {
+			_ = os.Remove(dir)
 		}
 	}
 	return nil
@@ -309,9 +470,10 @@ func (s *RunStore) HasArtifact(stage, name string) bool {
 	return err == nil && !info.IsDir()
 }
 
-// ListArtifacts devolve os nomes ordenados dos arquivos gravados na pasta do
-// Stage (ignorando subdiretórios e arquivos .tmp). Se a pasta ainda não existir,
-// devolve lista vazia sem erro.
+// ListArtifacts devolve os caminhos relativos ordenados (com separador `/`)
+// dos arquivos gravados na pasta do Stage, incluindo artefatos em subdiretórios
+// de dispositivo de 1 nível (`<device>/frr.conf`) e ignorando arquivos `.tmp`.
+// Se a pasta ainda não existir, devolve lista vazia sem erro.
 func (s *RunStore) ListArtifacts(stage string) ([]string, error) {
 	dir, err := s.StageDir(stage)
 	if err != nil {
@@ -331,10 +493,23 @@ func (s *RunStore) ListArtifacts(stage string) ([]string, error) {
 
 	out := make([]string, 0, len(entries))
 	for _, e := range entries {
-		if e.IsDir() || strings.HasSuffix(e.Name(), tmpSuffix) {
+		if strings.HasSuffix(e.Name(), tmpSuffix) {
 			continue
 		}
-		out = append(out, e.Name())
+		if !e.IsDir() {
+			out = append(out, e.Name())
+			continue
+		}
+		subEntries, sErr := os.ReadDir(filepath.Join(dir, e.Name()))
+		if sErr != nil {
+			return nil, fmt.Errorf("agents: falha ao listar %s/%s: %w", dir, e.Name(), sErr)
+		}
+		for _, se := range subEntries {
+			if se.IsDir() || strings.HasSuffix(se.Name(), tmpSuffix) {
+				continue
+			}
+			out = append(out, e.Name()+"/"+se.Name())
+		}
 	}
 	slices.Sort(out)
 	return out, nil
@@ -365,6 +540,12 @@ func (s *RunStore) FormatStatus(agent *Agent) (string, error) {
 	}
 	if state.RenderRetries > 0 {
 		fmt.Fprintf(&b, "Round-trips render/validate: %d\n", state.RenderRetries)
+	}
+	if len(state.RenderCompletedDevices) > 0 && state.Status != RunStatusCompleted {
+		fmt.Fprintf(&b, "Dispositivos já renderizados: %s\n", strings.Join(state.RenderCompletedDevices, ", "))
+	}
+	if strings.TrimSpace(state.LastError) != "" {
+		fmt.Fprintf(&b, "Último erro: %s\n", strings.TrimSpace(state.LastError))
 	}
 	if len(state.WorkspaceFiles) > 0 {
 		fmt.Fprintf(&b, "Workspace: %s\n", strings.Join(state.WorkspaceFiles, ", "))
@@ -403,6 +584,8 @@ func stageProgressLabel(state RunState, stageName string, idx, curIdx int, hasAr
 		switch state.Status {
 		case RunStatusFailedValidation:
 			return "falhou validação"
+		case RunStatusFailedStage:
+			return "falhou"
 		case RunStatusCancelled:
 			return "cancelado"
 		default:
@@ -422,7 +605,7 @@ func (s *RunStore) artifactPath(stage, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := validateBareFilename(name); err != nil {
+	if err := validateArtifactPath(name); err != nil {
 		return "", fmt.Errorf("%w: nome de artefato inválido %q: %v", ErrPathEscape, name, err)
 	}
 	return resolveContained(stageDir, name, s.root)

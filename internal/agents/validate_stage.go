@@ -53,6 +53,9 @@ type ValidateOutcome struct {
 var (
 	daemonMissingRouteMapRE = regexp.MustCompile(`The route-map '([^']+)' does not exist`)
 	staticMissingRouteMapRE = regexp.MustCompile(`^route-map "([^"]+)" `)
+	staticPeerDeclErrRE     = regexp.MustCompile(`'neighbor\s+(\S+)\s+(?:interface\s+(?:v6only\s+)?)?(?:remote-as|peer-group)\s+[^<][^']*'`)
+	daemonPeerDeclSyntaxRE  = regexp.MustCompile(`Unknown command(?:\[\d+\])?:\s*neighbor\s+(\S+)\s+(?:interface\s+(?:v6only\s+)?)?(?:remote-as|peer-group)\b`)
+	daemonSpecifyRemoteASRE = regexp.MustCompile(`Specify remote-as or peer-group commands first \(neighbor\s+(\S+)\b`)
 )
 
 // RunValidateStage executa o Stage 05-validate (`executor: script`): lê todos
@@ -91,33 +94,49 @@ func RunValidateStage(ctx context.Context, run *RunStore, opts ValidateOptions) 
 	warning := ""
 	var daemonFindings []validate.Finding
 
-	if frrConf, ok := artifacts["frr.conf"]; ok && strings.TrimSpace(frrConf) != "" {
+	var frrPaths []string
+	for _, name := range names {
+		_, base, err := splitArtifactPath(name)
+		if err == nil && base == "frr.conf" && strings.TrimSpace(artifacts[name]) != "" {
+			frrPaths = append(frrPaths, name)
+		}
+	}
+
+	if len(frrPaths) > 0 {
 		validatorFn := opts.DaemonValidator
 		if validatorFn == nil {
 			validatorFn = validate.Check
 		}
 
-		rep, vErr := validatorFn(ctx, frrConf, validate.Options{
-			Mode:    validate.ModeDaemon,
-			Strict:  false,
-			File:    "frr.conf",
-			Runtime: opts.Runtime,
-			Timeout: opts.Timeout,
-		})
-		if vErr != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
+		for _, frrPath := range frrPaths {
+			rep, vErr := validatorFn(ctx, artifacts[frrPath], validate.Options{
+				Mode:    validate.ModeDaemon,
+				Strict:  false,
+				File:    frrPath,
+				Runtime: opts.Runtime,
+				Timeout: opts.Timeout,
+			})
+			if vErr != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if errors.Is(vErr, container.ErrRuntimeUnavailable) || errors.Is(vErr, container.ErrImageMissing) {
+					mode = ValidateModeStatic
+					degraded = true
+					reason = vErr.Error()
+					warning = fmt.Sprintf("Stage %s degradado para passe estático apenas (%s): Carga em daemon FRR não foi executada.", StageValidate, reason)
+					break
+				}
+				return nil, fmt.Errorf("agents: %s falha operacional na Carga em daemon (%s): %w", StageValidate, frrPath, vErr)
 			}
-			if errors.Is(vErr, container.ErrRuntimeUnavailable) || errors.Is(vErr, container.ErrImageMissing) {
-				mode = ValidateModeStatic
-				degraded = true
-				reason = vErr.Error()
-				warning = fmt.Sprintf("Stage %s degradado para passe estático apenas (%s): Carga em daemon FRR não foi executada.", StageValidate, reason)
-			} else {
-				return nil, fmt.Errorf("agents: %s falha operacional na Carga em daemon: %w", StageValidate, vErr)
+			if rep != nil {
+				for _, f := range rep.Findings {
+					if strings.TrimSpace(f.File) == "" {
+						f.File = frrPath
+					}
+					daemonFindings = append(daemonFindings, f)
+				}
 			}
-		} else if rep != nil {
-			daemonFindings = rep.Findings
 		}
 	} else {
 		// Sem frr.conf não há como carregar no daemon; o passe estático já
@@ -160,11 +179,16 @@ func RunValidateStage(ctx context.Context, run *RunStore, opts ValidateOptions) 
 //   - validate.RuleMissingRouteMap é descartado quando static.dangling_ref ou
 //     static.declaration_order já acusa o mesmo route-map (mantendo o erro
 //     estático mais forte).
+//   - validate.RuleDaemonReject em cascata ("% Specify remote-as or peer-group
+//     commands first (neighbor <peer> ...)") é descartado quando a declaração
+//     de `neighbor <peer> remote-as/peer-group` no mesmo arquivo já falhou em
+//     static.consistency ou vtysh syntax, mantendo apenas a causa-raiz.
 //   - duplicatas exatas (severity, file, line, rule, message) são eliminadas.
 func CombineValidationFindings(staticFindings, daemonFindings []validate.Finding) []validate.Finding {
 	out := make([]validate.Finding, 0, len(staticFindings)+len(daemonFindings))
 	seen := make(map[string]bool, len(staticFindings)+len(daemonFindings))
 	coveredRouteMaps := make(map[string]bool)
+	failedPeerDecls := make(map[string]bool)
 
 	add := func(f validate.Finding) {
 		key := fmt.Sprintf("%s|%s|%d|%s|%s", f.Severity, f.File, f.Line, f.Rule, f.Message)
@@ -182,11 +206,31 @@ func CombineValidationFindings(staticFindings, daemonFindings []validate.Finding
 				coveredRouteMaps[m[1]] = true
 			}
 		}
+		if f.Rule == RuleStaticConsistency {
+			if m := staticPeerDeclErrRE.FindStringSubmatch(f.Message); m != nil {
+				failedPeerDecls[f.File+"\x00"+m[1]] = true
+			}
+		}
+	}
+
+	// Primeira passada nos achados do daemon para registrar declarações de
+	// neighbor que falharam em vtysh syntax (antes de filtrar cascatas do bgpd).
+	for _, f := range daemonFindings {
+		if f.Rule == validate.RuleSyntax {
+			if m := daemonPeerDeclSyntaxRE.FindStringSubmatch(f.Message); m != nil {
+				failedPeerDecls[f.File+"\x00"+m[1]] = true
+			}
+		}
 	}
 
 	for _, f := range daemonFindings {
 		if f.Rule == validate.RuleMissingRouteMap {
 			if m := daemonMissingRouteMapRE.FindStringSubmatch(f.Message); m != nil && coveredRouteMaps[m[1]] {
+				continue
+			}
+		}
+		if f.Rule == validate.RuleDaemonReject {
+			if m := daemonSpecifyRemoteASRE.FindStringSubmatch(f.Message); m != nil && failedPeerDecls[f.File+"\x00"+m[1]] {
 				continue
 			}
 		}
