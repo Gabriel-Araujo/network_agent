@@ -991,7 +991,7 @@ func TestWalkerContextCancellationAndCancelAction(t *testing.T) {
 			t.Fatalf("NewWalker: %v", err)
 		}
 
-		if _, err := w.Start(context.Background(), StartRequest{Tech: "evpn", Request: "evpn"}); !errors.Is(err, ErrUnknownTechPack) {
+		if _, err := w.Start(context.Background(), StartRequest{Tech: "babel", Request: "babel"}); !errors.Is(err, ErrUnknownTechPack) {
 			t.Fatalf("err = %v, want ErrUnknownTechPack", err)
 		}
 

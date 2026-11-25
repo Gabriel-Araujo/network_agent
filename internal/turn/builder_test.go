@@ -676,7 +676,7 @@ func TestBuilderValidationRetryAndExhaustion(t *testing.T) {
 }
 
 // TestBuilderTechPolicyFallbackUnroutableAndTieBreaker prova:
-// 1. Tecnologia FRR sem Tech pack (ospf6) -> fallback Builder single-turn + Aviso;
+// 1. Tecnologia FRR sem Tech pack (babel) -> fallback Builder single-turn + Aviso;
 // 2. Tecnologia não identificável -> UNROUTABLE sem chamar retrieval();
 // 3. Desempate via Classificador quando Protocol vem vazio.
 func TestBuilderTechPolicyFallbackUnroutableAndTieBreaker(t *testing.T) {
@@ -684,32 +684,32 @@ func TestBuilderTechPolicyFallbackUnroutableAndTieBreaker(t *testing.T) {
 		t.Cleanup(config.SetDir(t.TempDir()))
 		fake := &builderFakeLLM{
 			subagentReply: `{"subagent":"builder"}`,
-			filtersReply:  `{"protocol":"ospf6","daemon":"ospf6d","chunk_type":"command_reference"}`,
+			filtersReply:  `{"protocol":"babel","daemon":"babeld","chunk_type":"command_reference"}`,
 			stageResponses: []cannedStageResp{
-				{text: "single-turn ospf6 reply", inputTokens: 300, outputTokens: 50},
+				{text: "single-turn babel reply", inputTokens: 300, outputTokens: 50},
 			},
 		}
 		base := newBuilderTestAgent(t, fake, t.TempDir())
-		retCalls := stubRetrieval(t, []rag.Result{{Query: "ospf6"}}, nil)
+		retCalls := stubRetrieval(t, []rag.Result{{Query: "babel"}}, nil)
 
-		out, _, err := Run(context.Background(), base, nil, "Crie config OSPFv3 para IPv6", State{}, WithConversationID("conv-ospf6"))
+		out, _, err := Run(context.Background(), base, nil, "Crie config Babel para roteamento mesh", State{}, WithConversationID("conv-babel"))
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
 		if out.Subagent != "builder" {
 			t.Errorf("Subagent = %q, want builder", out.Subagent)
 		}
-		if out.Text != "single-turn ospf6 reply" {
+		if out.Text != "single-turn babel reply" {
 			t.Errorf("Text = %q, want single-turn reply", out.Text)
 		}
 		if *retCalls != 1 {
 			t.Errorf("single-turn fallback retrieval calls = %d, want 1", *retCalls)
 		}
 		hasPackWarn := slices.ContainsFunc(out.Warnings, func(w string) bool {
-			return strings.Contains(w, "ospf6") && strings.Contains(w, "Tech pack")
+			return strings.Contains(w, "babel") && strings.Contains(w, "Tech pack")
 		})
 		if !hasPackWarn {
-			t.Errorf("Warnings = %v, want Tech pack fallback Aviso for ospf6", out.Warnings)
+			t.Errorf("Warnings = %v, want Tech pack fallback Aviso for babel", out.Warnings)
 		}
 	})
 
