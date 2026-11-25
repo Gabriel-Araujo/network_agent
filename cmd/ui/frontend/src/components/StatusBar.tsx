@@ -1,3 +1,4 @@
+import { memo } from 'react'
 import { iconStyle, style } from '@react-spectrum/s2/style' with { type: 'macro' }
 import Clock from '@react-spectrum/s2/icons/Clock'
 import { ContextWindow, Conversation, contextOrigin, formatTs } from '../types'
@@ -34,7 +35,7 @@ interface StatusBarProps {
   contextWindow: ContextWindow | null
 }
 
-export default function StatusBar({ conversation, contextWindow }: StatusBarProps) {
+const StatusBar = memo(function StatusBar({ conversation, contextWindow }: StatusBarProps) {
   let input = 0
   let output = 0
   let contextUsed = 0
@@ -86,4 +87,7 @@ export default function StatusBar({ conversation, contextWindow }: StatusBarProp
       )}
     </footer>
   )
-}
+})
+
+export default StatusBar
+

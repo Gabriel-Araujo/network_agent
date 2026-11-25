@@ -1,3 +1,4 @@
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Accordion,
   AccordionItem,
@@ -89,6 +90,13 @@ const thinkingBody = style({
   maxHeight: '[320px]',
   overflowY: 'auto',
 })
+const thinkingLive = style({
+  font: 'ui',
+  lineHeight: 'body',
+  color: 'neutral',
+  whiteSpace: 'pre-wrap',
+  wordBreak: 'break-word',
+})
 
 const tools = style({ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 12 })
 const toolTitle = style({
@@ -130,47 +138,131 @@ const ACTION_ICONS: Record<string, React.ReactNode> = {
   eye: <Visibility styles={icon} />,
 }
 
+const EMPTY_KEYS: readonly string[] = []
+// Transição de altura do Disclosure do S2 dura 150 ms; aguarda 200 ms antes de
+// desmontar o conteúdo ao recolher para preservar a animação de fechamento.
+const COLLAPSE_UNMOUNT_MS = 200
+
+/**
+ * Uma sessão individual de Thinking em seu próprio `Accordion` (`isQuiet`),
+ * recolhido por padrão.
+ *
+ * O corpo só é montado quando o painel está expandido (lazy): enquanto
+ * recolhido, nenhum Markdown é parseado nem nós DOM extras ficam montados.
+ * Se o usuário expande durante o streaming, o texto ao vivo vai direto em
+ * `pre-wrap` (O(1) sem re-parsear Markdown a cada frame) e vira `Markdown`
+ * formatado assim que a sessão termina (`Concluído`).
+ */
+export const ThinkingSessionItem = memo(function ThinkingSessionItem({
+  session,
+  defaultExpanded = false,
+}: {
+  session: UiThinkingSession
+  defaultExpanded?: boolean
+}) {
+  const [expanded, setExpanded] = useState(defaultExpanded)
+  const [closing, setClosing] = useState(false)
+  const closeTimer = useRef<number | undefined>(undefined)
+  const frozenRef = useRef<{ content: string; streaming: boolean }>({
+    content: session.content,
+    streaming: !!session.streaming,
+  })
+
+  if (expanded) {
+    frozenRef.current = { content: session.content, streaming: !!session.streaming }
+  }
+
+  useEffect(() => () => window.clearTimeout(closeTimer.current), [])
+
+  const expandedKeys = useMemo(
+    () => (expanded ? [session.id] : EMPTY_KEYS),
+    [expanded, session.id],
+  )
+
+  const handleExpandedChange = useCallback(
+    (keys: Set<string | number>) => {
+      const next = keys.has(session.id)
+      window.clearTimeout(closeTimer.current)
+      if (next) {
+        setClosing(false)
+        setExpanded(true)
+      } else {
+        setExpanded(false)
+        setClosing(true)
+        closeTimer.current = window.setTimeout(() => setClosing(false), COLLAPSE_UNMOUNT_MS)
+      }
+    },
+    [session.id],
+  )
+
+  const showBody = expanded || closing
+  const body = expanded
+    ? { content: session.content, streaming: !!session.streaming }
+    : frozenRef.current
+
+  return (
+    <Accordion
+      isQuiet
+      size="S"
+      density="compact"
+      expandedKeys={expandedKeys}
+      onExpandedChange={handleExpandedChange}
+      data-thinking-id={session.id}
+    >
+      <AccordionItem id={session.id}>
+        <AccordionItemTitle>
+          <span className={thinkingHeader}>
+            <span>{session.label ? `Thinking · ${session.label}` : 'Thinking'}</span>
+            {session.streaming ? (
+              <span className={thinkingState} role="status" data-thinking-state="running">
+                <ProgressCircle size="S" isIndeterminate aria-label="Pensando" />
+                <span>Pensando…</span>
+              </span>
+            ) : (
+              <span className={thinkingState} data-thinking-state="done">
+                <CheckmarkCircle styles={doneIcon} aria-hidden="true" />
+                <span>Concluído</span>
+              </span>
+            )}
+          </span>
+        </AccordionItemTitle>
+        <AccordionItemPanel>
+          {showBody ? (
+            <div className={thinkingBody}>
+              {body.streaming ? (
+                <div className={thinkingLive} data-thinking-live="">
+                  {body.content}
+                </div>
+              ) : (
+                <Markdown content={body.content} />
+              )}
+            </div>
+          ) : null}
+        </AccordionItemPanel>
+      </AccordionItem>
+    </Accordion>
+  )
+})
+
 /**
  * Renderiza cada sessão de Thinking em seu próprio `Accordion` (`isQuiet`)
  * independente e recolhido por padrão — mesmo quando há sessões consecutivas.
- * Mostra explicitamente quando a sessão está em execução (`Pensando…`) e
- * quando parou (`Concluído`), com o conteúdo formatado em `Markdown`.
  */
-function ThinkingSessions({ sessions }: { sessions: UiThinkingSession[] }) {
+const ThinkingSessions = memo(function ThinkingSessions({
+  sessions,
+}: {
+  sessions: UiThinkingSession[]
+}) {
   return (
     <div className={thinkingList}>
       {sessions.map((s) => (
-        <Accordion key={s.id} isQuiet size="S" density="compact" data-thinking-id={s.id}>
-          <AccordionItem id={s.id}>
-            <AccordionItemTitle>
-              <span className={thinkingHeader}>
-                <span>{s.label ? `Thinking · ${s.label}` : 'Thinking'}</span>
-                {s.streaming ? (
-                  <span className={thinkingState} role="status" data-thinking-state="running">
-                    <ProgressCircle size="S" isIndeterminate aria-label="Pensando" />
-                    <span>Pensando…</span>
-                  </span>
-                ) : (
-                  <span className={thinkingState} data-thinking-state="done">
-                    <CheckmarkCircle styles={doneIcon} aria-hidden="true" />
-                    <span>Concluído</span>
-                  </span>
-                )}
-              </span>
-            </AccordionItemTitle>
-            <AccordionItemPanel>
-              <div className={thinkingBody}>
-                <Markdown content={s.content} streaming={s.streaming} />
-              </div>
-            </AccordionItemPanel>
-          </AccordionItem>
-        </Accordion>
+        <ThinkingSessionItem key={s.id} session={s} />
       ))}
     </div>
   )
-}
+})
 
-function ToolCallCard({ tc }: { tc: ToolCall }) {
+const ToolCallCard = memo(function ToolCallCard({ tc }: { tc: ToolCall }) {
   return (
     <Disclosure isQuiet size="S" density="compact">
       <DisclosureTitle>
@@ -187,7 +279,7 @@ function ToolCallCard({ tc }: { tc: ToolCall }) {
       </DisclosurePanel>
     </Disclosure>
   )
-}
+})
 
 function ThinkingIndicator() {
   return (
@@ -271,7 +363,7 @@ function WarningList({ warnings }: { warnings: string[] }) {
   )
 }
 
-export default function MessageBubble({ message }: { message: Message }) {
+const MessageBubble = memo(function MessageBubble({ message }: { message: Message }) {
   if (message.role === 'user') {
     return (
       <div className={userCol} data-msg-id={message.id}>
@@ -364,4 +456,6 @@ export default function MessageBubble({ message }: { message: Message }) {
       )}
     </div>
   )
-}
+})
+
+export default MessageBubble

@@ -256,7 +256,11 @@ ProgressCircle, ProgressBar, Divider, Link, Tooltip, InlineAlert, IllustratedMes
 Disclosure, Accordion (`Accordion`, `AccordionItem`, `AccordionItemHeader`, `AccordionItemTitle`,
 `AccordionItemPanel` — em 1.8.2, `Accordion` envolve `DisclosureGroup` com `DisclosureContext` e os
 demais são wrappers diretos sobre `Disclosure`/`DisclosureHeader`/`DisclosureTitle`/`DisclosurePanel`;
-conferido em `dist/private/Accordion.mjs`, 2026-11-23), Card, ListView, TreeView, TableView,
+`DisclosurePanel` mantém os filhos montados mesmo recolhido usando `hidden="until-found"` e anima a
+altura em 150 ms medindo `scrollHeight` em `useLayoutEffect`, então montar o corpo sob demanda ao
+expandir preserva a abertura e atrasar a desmontagem em ~200 ms ao recolher preserva o fechamento;
+conferido em `dist/private/{Accordion,Disclosure}.mjs`, `Disclosure.css` e `useDisclosure.mjs`,
+2026-11-23/25), Card, ListView, TreeView, TableView,
 Breadcrumbs, SideNav (alpha) e SideNavPanel (alpha).
 Fontes: <https://react-spectrum.adobe.com/llms.txt> e as páginas `<Componente>.md` correspondentes
 (ex.: <https://react-spectrum.adobe.com/Dialog.md>, <https://react-spectrum.adobe.com/Menu.md>).

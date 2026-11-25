@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { Message as GoMessage, Role, Status, ThinkingSession } from '../../bindings/github.com/Gabriel-Araujo/network_agent/internal/history/models'
-import MessageBubble from './MessageBubble'
+import MessageBubble, { ThinkingSessionItem } from './MessageBubble'
 import { Message, toUiMessages } from '../types'
 
 describe('MessageBubble × Thinking sessions', () => {
-  it('renderiza cada sessão de thinking (inclusive seguidas) em um accordion separado e recolhido por padrão', () => {
+  it('renderiza cada sessão de thinking (inclusive seguidas) em um accordion separado, recolhido e sem montar o corpo até expandir', () => {
     const message: Message = {
       id: 'm1',
       role: 'agent',
@@ -32,15 +32,26 @@ describe('MessageBubble × Thinking sessions', () => {
     expect(html).toContain('Thinking · 03-plan')
     expect(html).toContain('>Thinking<')
 
-    // Todas as sessões iniciam recolhidas (escondidas no accordion).
+    // Todas as sessões iniciam recolhidas (escondidas no accordion) e lazy:
+    // o conteúdo não é parseado nem montado enquanto o painel está fechado.
     expect(html.match(/aria-expanded="false"/g)).toHaveLength(3)
     expect(html).not.toContain('aria-expanded="true"')
-
-    // Conteúdo de cada sessão está no respectivo painel (sem misturar na resposta).
-    expect(html).toContain('Primeiro raciocínio consecutivo.')
-    expect(html).toContain('Segundo raciocínio consecutivo.')
-    expect(html).toContain('Terceiro raciocínio sem rótulo.')
+    expect(html).not.toContain('Primeiro raciocínio consecutivo.')
+    expect(html).not.toContain('Segundo raciocínio consecutivo.')
+    expect(html).not.toContain('Terceiro raciocínio sem rótulo.')
     expect(html).toContain('Resposta final ao usuário.')
+
+    // Ao expandir individualmente, cada sessão exibe apenas o próprio conteúdo.
+    const t1Html = renderToStaticMarkup(
+      <ThinkingSessionItem session={message.thinking![0]} defaultExpanded />,
+    )
+    const t2Html = renderToStaticMarkup(
+      <ThinkingSessionItem session={message.thinking![1]} defaultExpanded />,
+    )
+    expect(t1Html).toContain('aria-expanded="true"')
+    expect(t1Html).toContain('Primeiro raciocínio consecutivo.')
+    expect(t1Html).not.toContain('Segundo raciocínio consecutivo.')
+    expect(t2Html).toContain('Segundo raciocínio consecutivo.')
   })
 
   it('mostra explicitamente quando o thinking está em execução e quando parou, sem duplicar o indicador Trabalhando', () => {
@@ -84,38 +95,45 @@ describe('MessageBubble × Thinking sessions', () => {
     expect(stoppedHtml).toContain('Trabalhando')
   })
 
-  it('formata o conteúdo de thinking como Markdown', () => {
-    const message: Message = {
-      id: 'm2',
-      role: 'agent',
-      content: 'Resposta normal.',
-      status: 'done',
-      thinking: [
-        {
-          id: 't-md',
-          content: '## Plano\n\n- Verificar **ASN** `65001`\n- Validar `frr.conf`',
-        },
-      ],
-    }
+  it('renderiza texto leve ao vivo durante streaming e formata como Markdown ao concluir quando expandido', () => {
+    const md = '## Plano\n\n- Verificar **ASN** `65001`\n- Validar `frr.conf`'
 
-    const html = renderToStaticMarkup(<MessageBubble message={message} />)
+    // Enquanto streaming e expandido: texto direto sem re-parsear Markdown a cada frame.
+    const liveHtml = renderToStaticMarkup(
+      <ThinkingSessionItem
+        session={{ id: 't-md', content: md, streaming: true }}
+        defaultExpanded
+      />,
+    )
+    expect(liveHtml).toContain('data-thinking-live=""')
+    expect(liveHtml).toContain('## Plano')
+    expect(liveHtml).not.toContain('<h2')
 
-    expect(html).toContain('<h2')
-    expect(html).toContain('Plano')
-    expect(html).toContain('<ul')
-    expect(html).toContain('<strong')
-    expect(html).toContain('ASN')
-    expect(html).toContain('<code')
-    expect(html).toContain('65001')
+    // Assim que conclui: formata como Markdown.
+    const doneHtml = renderToStaticMarkup(
+      <ThinkingSessionItem
+        session={{ id: 't-md', content: md, streaming: false }}
+        defaultExpanded
+      />,
+    )
+    expect(doneHtml).not.toContain('data-thinking-live=')
+    expect(doneHtml).toContain('<h2')
+    expect(doneHtml).toContain('Plano')
+    expect(doneHtml).toContain('<ul')
+    expect(doneHtml).toContain('<strong')
+    expect(doneHtml).toContain('ASN')
+    expect(doneHtml).toContain('<code')
+    expect(doneHtml).toContain('65001')
   })
 
   it('exibe sessões de thinking já produzidas mesmo quando o turno termina em erro', () => {
+    const partial = { id: 't-partial', content: 'Raciocínio antes do erro.' }
     const message: Message = {
       id: 'm-err',
       role: 'agent',
       content: '',
       status: 'error',
-      thinking: [{ id: 't-partial', content: 'Raciocínio antes do erro.' }],
+      thinking: [partial],
       error: {
         what: 'O provedor não completou o turno',
         why: 'timeout',
@@ -126,8 +144,12 @@ describe('MessageBubble × Thinking sessions', () => {
     const html = renderToStaticMarkup(<MessageBubble message={message} />)
 
     expect(html).toContain('data-thinking-id="t-partial"')
-    expect(html).toContain('Raciocínio antes do erro.')
     expect(html).toContain('O provedor não completou o turno')
+
+    const expandedHtml = renderToStaticMarkup(
+      <ThinkingSessionItem session={partial} defaultExpanded />,
+    )
+    expect(expandedHtml).toContain('Raciocínio antes do erro.')
   })
 
   it('não renderiza accordions de thinking quando a mensagem não tem sessões', () => {

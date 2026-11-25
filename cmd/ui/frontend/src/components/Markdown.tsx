@@ -1,10 +1,10 @@
-import { ComponentPropsWithoutRef, ElementType, useMemo } from 'react'
+import { ComponentPropsWithoutRef, ElementType, memo } from 'react'
 import ReactMarkdown, { Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { css, style } from '@react-spectrum/s2/style' with { type: 'macro' }
 import CodeBlock, { mono } from './CodeBlock'
 import Mermaid from './Mermaid'
-import { extractMermaidBlocks, normalizeBlockContent } from '../mermaidBlocks'
+import { normalizeBlockContent } from '../mermaidBlocks'
 
 const root = style({
   font: 'ui',
@@ -118,6 +118,35 @@ const elements: Components = {
   pre: ({ children }) => <>{children}</>,
 }
 
+const REMARK_PLUGINS = [remarkGfm]
+
+function makeCode(streaming: boolean): NonNullable<Components['code']> {
+  return function MarkdownCode({ className, children }) {
+    // bloco de código com linguagem mermaid
+    const match = /language-(\w+)/.exec(className || '')
+    const isInline = !className && typeof children === 'string' && !children.includes('\n')
+    if (match?.[1] === 'mermaid') {
+      const code = normalizeBlockContent(String(children))
+      // Durante o streaming o diagrama ainda está incompleto: mostra o
+      // código cru e só renderiza o SVG quando a resposta fecha.
+      if (streaming) {
+        return <CodeBlock language="mermaid" code={code} />
+      }
+      return <Mermaid code={code} />
+    }
+    if (isInline) {
+      return <code className={`${inlineCode} ${mono}`}>{children}</code>
+    }
+    // bloco de código normal
+    return <CodeBlock language={match?.[1] ?? ''} code={String(children).replace(/\n$/, '')} />
+  }
+}
+
+// Identidades estáveis: passar objetos/funções inline para ReactMarkdown
+// desmontava e remontava <CodeBlock> e <Mermaid> a cada re-render.
+const DONE_COMPONENTS: Components = { ...elements, code: makeCode(false) }
+const STREAMING_COMPONENTS: Components = { ...elements, code: makeCode(true) }
+
 interface MarkdownProps {
   content: string
   /** Enquanto true, o texto ainda está chegando: blocos que só fazem sentido
@@ -130,49 +159,17 @@ interface MarkdownProps {
 // (docs/FRONTEND.md, Componentes), com os tokens do S2.
 // O Bloco de diagrama é renderizado client-side pelo componente <Mermaid>, que
 // usa o 'pele' — a sintaxe continua sendo Mermaid, a biblioteca não.
-//
-// Os blocos vêm da MESMA extração que a detecção do reparo automático
-// (mermaidBlocks.ts): fences, índices e fonte são um só. O <Mermaid> recebe o
-// fonte extraído em ordem; se a extração e o parse do react-markdown
-// divergirem num bloco, a guarda abaixo cai para o texto do próprio bloco —
-// o render nunca mostra o diagrama errado, e a divergência só faz a detecção
-// não acusar (fail-safe).
-export default function Markdown({ content, streaming = false }: MarkdownProps) {
-  const blocks = useMemo(() => extractMermaidBlocks(content), [content])
-  // Contador de blocos mermaid vistos nesta passada de render (ordem de
-  // documento = ordem de extração).
-  let mermaidSeen = 0
+const Markdown = memo(function Markdown({ content, streaming = false }: MarkdownProps) {
   return (
     <div className={`${root} ${edges}`}>
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          ...elements,
-          code: ({ className, children }) => {
-            // bloco de código com linguagem mermaid
-            const match = /language-(\w+)/.exec(className || '')
-            const isInline = !className && typeof children === 'string' && !children.includes('\n')
-            if (match?.[1] === 'mermaid') {
-              const raw = normalizeBlockContent(String(children))
-              const block = blocks[mermaidSeen++]
-              const code = block && block.source === raw ? block.source : raw
-              // Durante o streaming o diagrama ainda está incompleto: mostra o
-              // código cru e só renderiza o SVG quando a resposta fecha.
-              if (streaming) {
-                return <CodeBlock language="mermaid" code={code} />
-              }
-              return <Mermaid code={code} />
-            }
-            if (isInline) {
-              return <code className={`${inlineCode} ${mono}`}>{children}</code>
-            }
-            // bloco de código normal
-            return <CodeBlock language={match?.[1] ?? ''} code={String(children).replace(/\n$/, '')} />
-          },
-        }}
+        remarkPlugins={REMARK_PLUGINS}
+        components={streaming ? STREAMING_COMPONENTS : DONE_COMPONENTS}
       >
         {content}
       </ReactMarkdown>
     </div>
   )
-}
+})
+
+export default Markdown

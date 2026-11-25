@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/Gabriel-Araujo/network_agent/internal/agent"
 	"github.com/Gabriel-Araujo/network_agent/internal/history"
@@ -122,4 +124,92 @@ func TestAskAgentPersistsThinkingAndNeverResendsToProvider(t *testing.T) {
 	if len(last.Thinking) != 1 || last.Thinking[0].Content != "Raciocínio antes da queda" {
 		t.Fatalf("thinking parcial não foi preservado na mensagem de erro: %+v", last.Thinking)
 	}
+}
+
+func TestThinkingCoalescer(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		got  []turn.ThinkingEvent
+		done = make(chan struct{}, 1)
+	)
+	emit := func(ev turn.ThinkingEvent) {
+		mu.Lock()
+		got = append(got, ev)
+		mu.Unlock()
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+	}
+	snapshot := func() []turn.ThinkingEvent {
+		mu.Lock()
+		defer mu.Unlock()
+		cp := make([]turn.ThinkingEvent, len(got))
+		copy(cp, got)
+		return cp
+	}
+
+	c := newThinkingCoalescer(40*time.Millisecond, emit)
+
+	// 1. Primeiro delta da sessão s1 emite imediatamente (UI mostra "Pensando…" na hora).
+	c.Push(turn.ThinkingEvent{SessionID: "s1", Label: "01-intent", Delta: "A"})
+	if evs := snapshot(); len(evs) != 1 || evs[0].Delta != "A" || evs[0].Done {
+		t.Fatalf("primeiro evento deveria emitir de imediato: %+v", evs)
+	}
+
+	// 2. Rajada rápida de deltas da mesma sessão fica agrupada no buffer.
+	c.Push(turn.ThinkingEvent{SessionID: "s1", Label: "01-intent", Delta: "B"})
+	c.Push(turn.ThinkingEvent{SessionID: "s1", Label: "01-intent", Delta: "C"})
+	c.Push(turn.ThinkingEvent{SessionID: "s1", Label: "01-intent", Delta: "D"})
+	if evs := snapshot(); len(evs) != 1 {
+		t.Fatalf("rajada deveria aguardar janela de coalescência, vieram %d: %+v", len(evs), evs)
+	}
+
+	// 3. Done=true libera imediatamente o buffer acumulado + Done.
+	c.Push(turn.ThinkingEvent{SessionID: "s1", Label: "01-intent", Delta: "E", Done: true})
+	evs := snapshot()
+	if len(evs) != 2 {
+		t.Fatalf("esperava 2 eventos após Done, vieram %d: %+v", len(evs), evs)
+	}
+	if evs[1].SessionID != "s1" || evs[1].Delta != "BCDE" || !evs[1].Done {
+		t.Errorf("evento coalescido + Done inesperado: %+v", evs[1])
+	}
+
+	// 4. Sessão s2 começa imediatamente; trocar para s3 drena s2 antes sem mesclar.
+	c.Push(turn.ThinkingEvent{SessionID: "s2", Delta: "1"})
+	c.Push(turn.ThinkingEvent{SessionID: "s2", Delta: "2"})
+	c.Push(turn.ThinkingEvent{SessionID: "s2", Delta: "3"})
+	c.Push(turn.ThinkingEvent{SessionID: "s3", Label: "03-plan", Delta: "X"})
+
+	evs = snapshot()
+	if len(evs) != 5 {
+		t.Fatalf("esperava 5 eventos após troca de sessão, vieram %d: %+v", len(evs), evs)
+	}
+	if evs[2].SessionID != "s2" || evs[2].Delta != "1" {
+		t.Errorf("evs[2] = %+v", evs[2])
+	}
+	if evs[3].SessionID != "s2" || evs[3].Delta != "23" || evs[3].Done {
+		t.Errorf("evs[3] deveria drenar s2 antes de s3: %+v", evs[3])
+	}
+	if evs[4].SessionID != "s3" || evs[4].Label != "03-plan" || evs[4].Delta != "X" {
+		t.Errorf("evs[4] deveria iniciar s3 de imediato: %+v", evs[4])
+	}
+
+	// 5. Delta subsequente de s3 dispara automaticamente ao vencer a janela.
+	for len(done) > 0 {
+		<-done
+	}
+	c.Push(turn.ThinkingEvent{SessionID: "s3", Delta: "Y"})
+	c.Push(turn.ThinkingEvent{SessionID: "s3", Delta: "Z"})
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timer da coalescência não drenou s3 a tempo")
+	}
+	evs = snapshot()
+	if len(evs) != 6 || evs[5].SessionID != "s3" || evs[5].Delta != "YZ" || evs[5].Done {
+		t.Errorf("evs[5] após timer = %+v (all=%+v)", evs[len(evs)-1], evs)
+	}
+
+	c.Flush()
 }

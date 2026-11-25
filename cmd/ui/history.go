@@ -348,6 +348,9 @@ func (a *App) AskAgent(convID, prompt string) (history.Conversation, error) {
 	if runTurn != nil {
 		out, state, err = runTurn(a.ctx, ag, history.ProjectTranscript(conv.Messages), prompt, a.loadTurnState(convID))
 	} else {
+		thinkingBus := newThinkingCoalescer(thinkingFlushInterval, func(ev turn.ThinkingEvent) {
+			a.emitThinking(convID, ev)
+		})
 		out, state, err = turn.Run(
 			a.ctx,
 			ag,
@@ -356,10 +359,9 @@ func (a *App) AskAgent(convID, prompt string) (history.Conversation, error) {
 			a.loadTurnState(convID),
 			turn.WithConversationID(convID),
 			turn.WithStatusFunc(a.emitStatus),
-			turn.WithThinkingFunc(func(ev turn.ThinkingEvent) {
-				a.emitThinking(convID, ev)
-			}),
+			turn.WithThinkingFunc(thinkingBus.Push),
 		)
+		thinkingBus.Flush()
 	}
 
 	// O State é guardado ANTES de olhar o erro: ele vale nas duas saídas do

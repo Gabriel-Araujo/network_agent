@@ -323,7 +323,9 @@ O conteúdo de uma Aba de Conversa (`components/ChatArea.tsx`): a coluna que rol
 trilho de Perguntas por cima. O Bloco de diagrama tem seção própria, logo abaixo.
 
 - **Coluna:** 720 px no máximo, centralizada, com 44 px de respiro dos lados; é ela que rola, e o
-  composer fica fora dela, embaixo. Rola até o fim a cada mensagem nova.
+  composer fica fora dela, embaixo. Rola suavemente até o fim quando entra uma mensagem nova e
+  acompanha o streaming sem reiniciar `smooth` a cada delta (só acompanha se o usuário já estiver
+  perto do fundo, respeitando rolagem manual para cima).
 - **Usuário** (`MessageBubble.tsx`): bolha à direita, `accent-subtle`, até 80% da coluna. Embaixo, a
   hora e a linha de tokens do turno (entrada, saída, total e o contexto com a origem).
 - **Agente:** sem bolha, na largura da coluna. No topo, o autor (o Subagente, ou "Agente"), só depois
@@ -331,17 +333,27 @@ trilho de Perguntas por cima. O Bloco de diagrama tem seção própria, logo aba
   `CheckmarkCircle` e o resultado no painel), o Markdown (ou o "Trabalhando" com `ProgressCircle`
   enquanto não há texto nem uma sessão de Thinking em execução), o status do reparo do diagrama, o Aviso e a meta (hora, duração, tokens). O
   texto novo não faz fade: as keyframes do protótipo não entram.
-- **Thinking** (`MessageBubble.tsx`, `ThinkingSessions`): cada sessão de raciocínio emitida pelo
-  modelo (inclusive sessões consecutivas, que nunca são mescladas) é renderizada em seu próprio
-  `Accordion` do S2 (`isQuiet`, `size="S"`, `density="compact"`, com `AccordionItem`/`AccordionItemTitle`/`AccordionItemPanel`),
-  recolhido por padrão e com 8 px de vão entre eles. O título é "Thinking" (ou "Thinking · `<stage>`"
-  nos Stages LLM do Pipeline do Builder) e exibe explicitamente o estado da sessão: em execução
-  (`ProgressCircle size="S"` + "Pensando…", com `role="status"` enquanto `agent:thinking` ainda não
-  sinalizou `done`, ocultando o "Trabalhando" duplicado abaixo) ou parada (`CheckmarkCircle` +
-  "Concluído"). O conteúdo do painel é formatado com `Markdown` (altura máxima 320 px com rolagem).
-  Aparece também acima do `InlineAlert` quando o turno falha depois de raciocinar. As sessões são
-  gravadas no histórico em disco apenas para visualização e nunca voltam ao provedor nos turnos
-  seguintes.
+- **Thinking** (`MessageBubble.tsx`, `ThinkingSessions`/`ThinkingSessionItem`): cada sessão de
+  raciocínio emitida pelo modelo (inclusive sessões consecutivas, que nunca são mescladas) é
+  renderizada em seu próprio `Accordion` do S2 (`isQuiet`, `size="S"`, `density="compact"`,
+  controlado via `expandedKeys`/`onExpandedChange`, com `AccordionItem`/`AccordionItemTitle`/
+  `AccordionItemPanel`), recolhido por padrão e com 8 px de vão entre eles. O título é "Thinking"
+  (ou "Thinking · `<stage>`" nos Stages LLM do Pipeline do Builder) e exibe explicitamente o estado
+  da sessão: em execução (`ProgressCircle size="S"` + "Pensando…", com `role="status"` enquanto
+  `agent:thinking` ainda não sinalizou `done`, ocultando o "Trabalhando" duplicado abaixo) ou parada
+  (`CheckmarkCircle` + "Concluído"). O corpo do painel (altura máxima 320 px com rolagem) é montado
+  sob demanda (**lazy**): enquanto recolhido, nenhum `Markdown` é parseado nem nós DOM ficam
+  montados; ao recolher, o conteúdo congelado permanece montado por 200 ms para acompanhar a
+  transição de 150 ms do S2 antes de desmontar. Quando expandido durante o streaming, renderiza em
+  texto leve (`pre-wrap`, sem re-parsear Markdown a cada frame) e passa para `Markdown` formatado
+  assim que a sessão conclui (`Concluído`). No Go (`cmd/ui/thinking.go`), deltas intermediários de
+  `agent:thinking` são coalescidos numa janela de ~60 ms por sessão (o primeiro delta, trocas de
+  sessão e `done` saem na hora); no front (`App.tsx`), deltas de `agent:thinking` e `agent:token`
+  entram numa fila drenada no máximo uma vez por quadro (`requestAnimationFrame`), com componentes
+  do shell (`Titlebar`, `Sidebar`, `TabBar`, `StatusBar`, `Home`, `LogDrawer`), `ChatArea`,
+  `MessageBubble`, `Markdown` e `Mermaid` memoizados para isolar o stream. Aparece também acima do
+  `InlineAlert` quando o turno falha depois de raciocinar. As sessões são gravadas no histórico em
+  disco apenas para visualização e nunca voltam ao provedor nos turnos seguintes.
 - **Erro do turno:** um `InlineAlert negative` no lugar da resposta: o título é o "o quê", e o
   conteúdo traz a causa (em JetBrains Mono, `pre-wrap`, porque o parse error do mermaid vem
   multilinha e o caret precisa alinhar) e o próximo passo.
@@ -349,8 +361,9 @@ trilho de Perguntas por cima. O Bloco de diagrama tem seção própria, logo aba
   resposta e no erro. Nunca vira toast.
 - **Markdown** (`Markdown.tsx`): cada elemento tem uma classe do macro, pelo `components` do
   `react-markdown` (parágrafo, listas, citação, títulos, tabela com borda e rolagem, link, código
-  inline, `hr`, caixa de seleção do GFM). O `<pre>` do react-markdown some (`pre: Fragment`): o
-  bloco de código e o diagrama trazem o invólucro deles.
+  inline, `hr`, caixa de seleção do GFM), definidos em escopo de módulo (assim como `remarkGfm`) e
+  com o componente memoizado para não desmontar blocos de código/diagramas em re-renders. O `<pre>`
+  do react-markdown some (`pre: Fragment`): o bloco de código e o diagrama trazem o invólucro deles.
 - **Bloco de código** (`CodeBlock.tsx`): a linguagem da fence no cabeçalho e o copiar (`ActionButton
   isQuiet` + `Copy` + `Tooltip` "Copiar"), sem realce. Copiar usa o `Clipboard` do Wails (e o
   `navigator.clipboard` fora do app) e dispara o toast "Código copiado." ou "Não foi possível
@@ -519,7 +532,7 @@ elemento.
 | Bolha do usuário | própria | **pronto** | `MessageBubble.tsx` |
 | Meta da mensagem | própria | **pronto** | `MessageBubble.tsx` |
 | Tool call, "Mostrar resposta original" | S2 `Disclosure isQuiet`, densidade compacta | **pronto** | `MessageBubble.tsx` |
-| Sessão de Thinking | S2 `Accordion isQuiet` + `AccordionItem` (`size="S"`, `density="compact"`, um `Accordion` por sessão, recolhido por padrão; `ProgressCircle size="S"` + "Pensando…" em execução e `CheckmarkCircle` + "Concluído" quando para; painel em `Markdown`) | **pronto** | `MessageBubble.tsx` |
+| Sessão de Thinking | S2 `Accordion isQuiet` + `AccordionItem` (`size="S"`, `density="compact"`, um `Accordion` por sessão, recolhido por padrão; `ProgressCircle size="S"` + "Pensando…" em execução e `CheckmarkCircle` + "Concluído" quando para; painel montado sob demanda, texto leve `pre-wrap` ao vivo e `Markdown` ao concluir) | **pronto** | `MessageBubble.tsx` |
 | Pensando | S2 `ProgressCircle size="S" isIndeterminate` | **pronto** | `MessageBubble.tsx` |
 | Erro do turno | S2 `InlineAlert variant="negative"` | **pronto** | `MessageBubble.tsx` |
 | Avisos | um S2 `InlineAlert variant="notice"` por mensagem, com a lista dentro; na bolha, nunca num toast | **pronto** | `MessageBubble.tsx` |
