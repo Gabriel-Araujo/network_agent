@@ -32,6 +32,7 @@ The shape below is local to this skill. The teacher keeps its own, in
 | `bfd` | complete |
 | `evpn` | complete |
 | `ldp` | complete |
+| `nhrp` | complete |
 
 ## Adding a Pack
 

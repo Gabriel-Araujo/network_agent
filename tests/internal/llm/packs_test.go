@@ -61,6 +61,11 @@ var bodyForms = []struct{ form, source string }{
 	// The clicmd `discovery transport-address A.B.C.D | A:B::C:D` groups no
 	// alternatives, so its IPv6 form parses as a bare address.
 	{"discovery transport-address X:X::X:X", "ldpd › Sample configuration"},
+	// The tunnel lines of nhrpd, which no clicmd declares and the samples show
+	// on every node, and the BGP line by which a hub redistributes the NHRP routes.
+	{"tunnel source NAME", "nhrpd › Spoke1 configuration"},
+	{"tunnel protection vici profile NAME", "nhrpd › Spoke1 configuration"},
+	{"redistribute nhrp", "nhrpd › Routing Design"},
 }
 
 // TestPackExamplesPassDryRun feeds the first fenced block of every example of
@@ -284,6 +289,9 @@ func TestPackCheckersCatchTheirFailures(t *testing.T) {
 		" vni 16777216":                       false,
 		" discovery transport-address ::1":    true,
 		" discovery transport-address ::zz":   false,
+		" tunnel source eth0":                 true,
+		" ip nhrp network-id 0":               false,
+		" ip nhrp nhs dynamic nbma hub.local": false,
 	} {
 		if got := isCorpusCommand(grammars, line); got != want {
 			t.Errorf("isCorpusCommand(%q) = %v, want %v", line, got, want)

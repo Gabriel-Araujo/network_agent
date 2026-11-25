@@ -35,6 +35,7 @@ used here.
 | `bfd` | The `bfd` block that Binding lines and monitored static routes name: profiles and peers, detection timers, echo and passive modes, single-hop and multihop sessions |
 | `evpn` | BGP EVPN over VXLAN on iBGP sessions: EVPN in the underlay instance, L2VNIs and L3VNIs, route targets of MAC-VRFs and IP-VRFs, Type-5 export, BUM flooding, SVI addresses as Type-2 routes, route reflectors of EVPN routes, EVPN multihoming |
 | `ldp` | MPLS label distribution by LDP: discovery interfaces and transport addresses, IPv4 and IPv6 on a dual-stack LSR, authenticated neighbors, session holdtime and hello timers, ordered control, GTSM |
+| `nhrp` | NHRP for DMVPN over a GRE tunnel: hubs and spokes, registration with one or more hubs, spoke-to-spoke shortcut tunnels and the Traffic Indications of the hub, IPsec protection by strongSwan, a spoke with a dynamic NBMA address, the NHRP holdtime |
 
 ## Procedure
 
@@ -158,7 +159,7 @@ the file carried would be the secret itself.
 - A line whose argument is the secret is left out: `neighbor <peer> password`,
   `ip ospf authentication-key`, `ip ospf message-digest-key`,
   `ipv6 ospf6 authentication key-id`, `isis password`,
-  `area-password`, `domain-password`, `password`, `enable password`. In its place a warning names the line the
+  `area-password`, `domain-password`, `ip nhrp authentication`, `password`, `enable password`. In its place a warning names the line the
   operator adds on the router: `! WARNING: <line> is left out; add it on the router, never in this file`.
 - A secret has no placeholder either (`<SECRET>`, `changeme`): `vtysh` takes the word as the
   secret.
