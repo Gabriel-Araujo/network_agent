@@ -3,7 +3,6 @@ package config
 import (
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 )
 
@@ -21,10 +20,12 @@ func tempHome(t *testing.T) string {
 	return home
 }
 
-// reopen descarta a memoização sem mexer no home: é o que um processo novo vê
-// na primeira leitura de material, com o espelho já no disco.
+// reopen limpa o estado de projeção do processo sem mexer no home: é o que um
+// processo novo vê na primeira leitura de material, com o espelho já no disco.
 func reopen() {
-	materialRoot = sync.OnceValues(seedMaterial)
+	materialMu.Lock()
+	seededDir = ""
+	materialMu.Unlock()
 }
 
 // TestMaterialFileSeedsTheMirror é a primeira direção: a primeira chamada
@@ -98,6 +99,56 @@ func TestMaterialFileOverwritesDivergentFile(t *testing.T) {
 	}
 	if string(got) != string(embedded) {
 		t.Errorf("AGENT.md do espelho = %q..., want o conteúdo embutido de volta", string(got[:min(len(got), 40)]))
+	}
+}
+
+// TestMaterialFileReconcilesMidProcessDrift garante que, mesmo dentro do mesmo
+// processo já inicializado (sem reopen), qualquer sobrescrita ou remoção
+// externa no espelho (ex.: outro binário/worktree) é curada na próxima leitura
+// de material antes que o chamador leia arquivos de outra versão.
+func TestMaterialFileReconcilesMidProcessDrift(t *testing.T) {
+	home := tempHome(t)
+
+	if _, err := MaterialFile("resources/agents"); err != nil {
+		t.Fatalf("primeira semeadura: %v", err)
+	}
+
+	drifted := filepath.Join(home, "resources", "agents", "builder", "stages", "04-render", "CONTEXT.md")
+	removed := filepath.Join(home, "resources", "agents", "teacher", "AGENT.md")
+	wantDrifted, err := os.ReadFile(drifted)
+	if err != nil {
+		t.Fatalf("lendo 04-render/CONTEXT.md semeado: %v", err)
+	}
+	wantRemoved, err := os.ReadFile(removed)
+	if err != nil {
+		t.Fatalf("lendo teacher/AGENT.md semeado: %v", err)
+	}
+
+	if err := os.WriteFile(drifted, []byte("versão antiga de outra branch"), 0o600); err != nil {
+		t.Fatalf("sobrescrevendo arquivo do espelho: %v", err)
+	}
+	if err := os.Remove(removed); err != nil {
+		t.Fatalf("removendo arquivo do espelho: %v", err)
+	}
+
+	if _, err := MaterialFile("resources/agents"); err != nil {
+		t.Fatalf("reconciliação no mesmo processo: %v", err)
+	}
+
+	gotDrifted, err := os.ReadFile(drifted)
+	if err != nil {
+		t.Fatalf("lendo 04-render/CONTEXT.md reconciliado: %v", err)
+	}
+	if string(gotDrifted) != string(wantDrifted) {
+		t.Errorf("04-render/CONTEXT.md não foi reconciliado no mesmo processo")
+	}
+
+	gotRemoved, err := os.ReadFile(removed)
+	if err != nil {
+		t.Fatalf("teacher/AGENT.md removido não foi restaurado: %v", err)
+	}
+	if string(gotRemoved) != string(wantRemoved) {
+		t.Errorf("teacher/AGENT.md restaurado diverge do conteúdo embutido")
 	}
 }
 

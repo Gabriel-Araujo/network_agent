@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Gabriel-Araujo/network_agent/internal/config"
 	"github.com/Gabriel-Araujo/network_agent/internal/history"
 	"github.com/Gabriel-Araujo/network_agent/internal/paths"
 	"github.com/Gabriel-Araujo/network_agent/internal/skills"
@@ -271,6 +272,7 @@ func toolOutputs(t *testing.T, request map[string]any) []string {
 // throwaway configs root, so the test does not depend on the repo's AGENT.md.
 func subagentAgent(t *testing.T, client *openai.Client, name string) *Agent {
 	t.Helper()
+	t.Cleanup(config.SetDir(t.TempDir()))
 	root := t.TempDir()
 	dir := filepath.Join(root, name)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -347,6 +349,7 @@ func TestCallToolRefusesSubAgentToADispatchedSubagente(t *testing.T) {
 // catalogs are spelled out here rather than read from subagentSkills, so a
 // row added, dropped or widened fails this test instead of agreeing with it.
 func TestSubagentSkillActivationNarrowedToThePrompt(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
 	want := map[string][]string{
 		"builder":     {"frr-file-builder"},
 		"illustrator": {"mermaid"},
@@ -394,6 +397,7 @@ func TestSubagentSkillActivationNarrowedToThePrompt(t *testing.T) {
 // table is code; a toolset silently without the activation is the failure the
 // narrowing exists to avoid, so it must never be the quiet outcome.
 func TestSubagentSkillsUnknownNameIsAnExplicitError(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
 	previous := subagentSkills
 	subagentSkills = map[string][]string{"illustrator": {"no-such-skill"}}
 	t.Cleanup(func() { subagentSkills = previous })
@@ -462,6 +466,8 @@ func TestBuilderPromptKeepsOnlyTheFlow(t *testing.T) {
 // it when the turn has a protocol, the pack read_skill_file reaches when it has
 // none, the tool openings the reply has to copy, the refusals, and the disk.
 func TestSubagentFlowsConsumeTheSkillBody(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
+
 	sk, ok := skills.LoadSkills().Get("frr-file-builder")
 	if !ok {
 		t.Fatal("skill frr-file-builder not loaded")
@@ -652,6 +658,7 @@ func repoAgentMD(t *testing.T, name string) string {
 // directions are in the same test: the same call with the file in place must
 // report nothing, because a success that warns blinds the channel.
 func TestChatCarriesTheToolFailureOutOfTheTurn(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
 	workspace := t.TempDir()
 
 	chat := func(t *testing.T) ([]tools.Report, []string) {
@@ -714,6 +721,7 @@ func TestChatCarriesTheToolFailureOutOfTheTurn(t *testing.T) {
 // fora da lista: o callTool recusa, o modelo nunca lê a regra, e registrar
 // "ativou" ali seria a mentira que esta linha existe para não contar.
 func TestChatRegistraAAtivacaoEntregue(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
 	provider := func(t *testing.T) *httptest.Server {
 		var calls int
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

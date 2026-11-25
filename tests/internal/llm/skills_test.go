@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	llm2 "github.com/Gabriel-Araujo/network_agent/internal/agent"
+	"github.com/Gabriel-Araujo/network_agent/internal/config"
 	"github.com/Gabriel-Araujo/network_agent/internal/skills"
 	"github.com/Gabriel-Araujo/network_agent/internal/tools"
 	"github.com/openai/openai-go/v3/responses"
@@ -21,6 +22,7 @@ import (
 // frontmatter is only a logged warning in LoadDir, so a missing entry here is
 // how it shows.
 func TestMermaidSkillInCatalog(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
 	t.Chdir(repoRoot(t))
 
 	reg := skills.LoadSkills()
@@ -88,6 +90,7 @@ func TestMermaidSkillInCatalog(t *testing.T) {
 // examples/: a row naming a missing file is an example the model asks for and
 // never gets, and a file with no row is one it can only pick blind.
 func TestFrrFileBuilderSkillInCatalog(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
 	t.Chdir(repoRoot(t))
 
 	const skill = "frr-file-builder"
@@ -215,6 +218,7 @@ var pipelineSkills = []string{"frr-file-builder", "frr-intent-analyzer", "frr-ra
 // 12 of 30 calls in the ticket 28 batch, and t11 never reached mermaid — so
 // their names must not reach a dispatched model through any tool.
 func TestSkillActivationNarrowedForTheSubagente(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
 	t.Chdir(repoRoot(t))
 
 	dispatched, err := tools.GetFileAndSkillTools([]string{"mermaid"})
@@ -271,6 +275,7 @@ func TestSkillActivationNarrowedForTheSubagente(t *testing.T) {
 // the full registry and checks no activation (ReadSkillFileNoActivation), so a
 // turn that never called use_skill still reaches the references.
 func TestReadSkillFileServesTheReferenceWithoutActivation(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
 	t.Chdir(repoRoot(t))
 
 	toolset, err := tools.GetFileAndSkillTools([]string{"mermaid"})

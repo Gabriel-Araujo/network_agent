@@ -233,6 +233,8 @@ func toolOutput(t *testing.T, item responses.ResponseInputItemUnionParam) string
 // tech-pack do Teacher resolvia pelo CWD do processo (cmd/ui) e falhava. Aqui o
 // CWD é internal/tools, e o material tem de ser achado do mesmo jeito.
 func TestCallFunctionResolvesBothRoots(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
+
 	workspace := t.TempDir()
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -312,4 +314,151 @@ func TestCallFunctionResolvesBothRoots(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(cwd, "frr.conf")); err == nil {
 		t.Error("frr.conf apareceu no CWD do processo: a raiz voltou a ser o CWD")
 	}
+}
+
+func TestWriteWorkspaceBatch(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
+
+	t.Run("recusa de raiz emite exatamente 1 Report sem tocar o disco", func(t *testing.T) {
+		gone := filepath.Join(t.TempDir(), "pasta-removida")
+		appRoot, err := config.MaterialRoot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		batch := []WorkspaceBatchFile{
+			{Path: "rr1/frr.conf", Content: "hostname RR1\n"},
+			{Path: "rr2/frr.conf", Content: "hostname RR2\n"},
+			{Path: "README.md", Content: "# Guia\n"},
+		}
+		for _, tc := range []struct {
+			name      string
+			workspace string
+			wantErr   error
+		}{
+			{"sem workspace", "", filetools.ErrNoWorkspace},
+			{"workspace removido", gone, filetools.ErrWorkspaceGone},
+			{"workspace somente leitura", appRoot, filetools.ErrReadOnlyRoot},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				results, reports := WriteWorkspaceBatch(tc.workspace, batch)
+				if len(results) != 0 {
+					t.Errorf("results = %+v, want vazio", results)
+				}
+				if len(reports) != 1 {
+					t.Fatalf("len(reports) = %d, want 1 (%+v)", len(reports), reports)
+				}
+				if !errors.Is(reports[0].Err, tc.wantErr) {
+					t.Errorf("report err = %v, want %v", reports[0].Err, tc.wantErr)
+				}
+				if reports[0].Path != "" {
+					t.Errorf("recusa de raiz não deve culpar arquivo específico, got Path=%q", reports[0].Path)
+				}
+			})
+		}
+	})
+
+	t.Run("pré-validação bloqueia tudo antes da primeira escrita", func(t *testing.T) {
+		ws := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws, "existing-dir"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Path traversal no 2º arquivo -> 1º arquivo não pode ser criado.
+		results, reports := WriteWorkspaceBatch(ws, []WorkspaceBatchFile{
+			{Path: "rr1/frr.conf", Content: "hostname RR1\n"},
+			{Path: "../escape.conf", Content: "bad\n"},
+		})
+		if len(results) != 0 || len(reports) != 1 || !errors.Is(reports[0].Err, filetools.ErrOutsideRoot) {
+			t.Fatalf("traversal: results=%v reports=%+v", results, reports)
+		}
+		if _, err := os.Stat(filepath.Join(ws, "rr1", "frr.conf")); !os.IsNotExist(err) {
+			t.Errorf("rr1/frr.conf não deveria existir após falha de pré-validação")
+		}
+
+		// 2. Destino é diretório existente no 2º arquivo -> 1º arquivo não é criado.
+		results, reports = WriteWorkspaceBatch(ws, []WorkspaceBatchFile{
+			{Path: "rr1/frr.conf", Content: "hostname RR1\n"},
+			{Path: "existing-dir", Content: "conteudo\n"},
+		})
+		if len(results) != 0 || len(reports) != 1 {
+			t.Fatalf("dir destino: results=%v reports=%+v", results, reports)
+		}
+		if _, err := os.Stat(filepath.Join(ws, "rr1", "frr.conf")); !os.IsNotExist(err) {
+			t.Errorf("rr1/frr.conf não deveria existir quando destino do 2º item é diretório")
+		}
+
+		// 3. Tamanho acima do limite no 2º arquivo -> 1º arquivo não é criado.
+		huge := strings.Repeat("a", filetools.MAX_EDIT_FILE_SIZE+1)
+		results, reports = WriteWorkspaceBatch(ws, []WorkspaceBatchFile{
+			{Path: "rr1/frr.conf", Content: "hostname RR1\n"},
+			{Path: "rr2/frr.conf", Content: huge},
+		})
+		if len(results) != 0 || len(reports) != 1 || !errors.Is(reports[0].Err, filetools.ErrTooLarge) {
+			t.Fatalf("too large: results=%v reports=%+v", results, reports)
+		}
+		if _, err := os.Stat(filepath.Join(ws, "rr1", "frr.conf")); !os.IsNotExist(err) {
+			t.Errorf("rr1/frr.conf não deveria existir quando 2º item excede MAX_EDIT_FILE_SIZE")
+		}
+	})
+
+	t.Run("erro de I/O no meio do lote faz rollback completo", func(t *testing.T) {
+		ws := t.TempDir()
+		// Arquivo pré-existente que será sobrescrito no item 0 e deve ser restaurado.
+		origContent := "hostname OLD-R1\n"
+		if err := os.WriteFile(filepath.Join(ws, "README.md"), []byte(origContent), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Arquivo alheio que nunca deve ser tocado.
+		if err := os.WriteFile(filepath.Join(ws, "keep.txt"), []byte("intacto"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		prevFn := batchWriteFileFn
+		t.Cleanup(func() { batchWriteFileFn = prevFn })
+
+		calls := 0
+		batchWriteFileFn = func(workingDir, filePath, content string) (string, error) {
+			calls++
+			if calls == 3 {
+				return "Error: simulated disk full", errors.New("simulated disk full")
+			}
+			return filetools.WriteFile(workingDir, filePath, content)
+		}
+
+		results, reports := WriteWorkspaceBatch(ws, []WorkspaceBatchFile{
+			{Path: "README.md", Content: "# Novo README\n"},
+			{Path: "rr1/frr.conf", Content: "hostname RR1\n"},
+			{Path: "rr2/frr.conf", Content: "hostname RR2\n"},
+		})
+
+		if len(results) != 0 {
+			t.Errorf("results após rollback limpo = %+v, want vazio", results)
+		}
+		if len(reports) != 1 || !strings.Contains(reports[0].Err.Error(), "simulated disk full") {
+			t.Fatalf("reports = %+v, want 1 erro simulado", reports)
+		}
+
+		// README.md deve ter sido restaurado exatamente ao conteúdo original.
+		gotReadme, err := os.ReadFile(filepath.Join(ws, "README.md"))
+		if err != nil {
+			t.Fatalf("ReadFile(README.md): %v", err)
+		}
+		if string(gotReadme) != origContent {
+			t.Errorf("README.md após rollback = %q, want %q", string(gotReadme), origContent)
+		}
+
+		// rr1/frr.conf e o subdiretório rr1/ recém-criados devem ter sido removidos.
+		if _, err := os.Stat(filepath.Join(ws, "rr1", "frr.conf")); !os.IsNotExist(err) {
+			t.Errorf("rr1/frr.conf deveria ter sido removido no rollback")
+		}
+		if _, err := os.Stat(filepath.Join(ws, "rr1")); !os.IsNotExist(err) {
+			t.Errorf("diretório rr1/ vazio criado no lote deveria ter sido removido no rollback")
+		}
+
+		// keep.txt intacto.
+		gotKeep, err := os.ReadFile(filepath.Join(ws, "keep.txt"))
+		if err != nil || string(gotKeep) != "intacto" {
+			t.Errorf("keep.txt alterado: %q err=%v", string(gotKeep), err)
+		}
+	})
 }

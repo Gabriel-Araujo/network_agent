@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Gabriel-Araujo/network_agent/internal/config"
 )
 
 // TestActivationDeliversTheTurnPack pins the result of use_skill against the
@@ -13,6 +15,8 @@ import (
 // line that says why there is none, plus the RAG reach line when the turn
 // retrieved for a protocol; mermaid is its body and nothing else.
 func TestActivationDeliversTheTurnPack(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
+
 	reg := LoadSkills()
 	pack := []string{"references/bgp/TECH.md", "references/bgp/syntax.md", "references/bgp/doctrine.md"}
 	const (

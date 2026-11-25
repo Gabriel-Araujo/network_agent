@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	llm2 "github.com/Gabriel-Araujo/network_agent/internal/agent"
+	"github.com/Gabriel-Araujo/network_agent/internal/config"
 	"github.com/Gabriel-Araujo/network_agent/internal/skills"
 	"github.com/openai/openai-go/v3/responses"
 )
@@ -43,6 +44,7 @@ func callOutput(t *testing.T, res responses.ResponseInputItemUnionParam) string 
 }
 
 func TestToolCallReadsFileFromRepoRoot(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
 	// toolCall despacha para tools.CallFunction, que usa workingDirectory=".".
 	root := repoRoot(t)
 	t.Chdir(root)
@@ -85,6 +87,7 @@ func TestToolCallInvalidFunction(t *testing.T) {
 }
 
 func TestSkillCallUseExistingSkill(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
 	// LoadSkills usa caminho relativo ./resources/agent/skills.
 	root := repoRoot(t)
 	t.Chdir(root)
@@ -117,6 +120,7 @@ func TestSkillCallUseExistingSkill(t *testing.T) {
 }
 
 func TestSkillCallUnknownSkill(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
 	t.Chdir(repoRoot(t))
 
 	a := &llm2.Agent{}
@@ -137,6 +141,7 @@ func TestSkillCallUnknownSkill(t *testing.T) {
 }
 
 func TestSkillCallInvalidArguments(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
 	// skillCall -> HandleSkillCall -> LoadSkills() usa caminho relativo.
 	t.Chdir(repoRoot(t))
 
@@ -158,6 +163,7 @@ func TestSkillCallInvalidArguments(t *testing.T) {
 }
 
 func TestSkillCallReadSkillFile(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
 	root := repoRoot(t)
 	t.Chdir(root)
 
