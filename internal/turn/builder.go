@@ -97,15 +97,15 @@ var intentResumeList = classifier.List{
 	Values: []classifier.Value{
 		{
 			Name:        "answer",
-			Description: "Provides answers, parameters, IP addresses, ASNs, router IDs, interfaces, prefixes, or clarifications to the pending configuration questions",
+			Description: "Answers, clarifies, accepts defaults, or declines optional features in response to the pending questions (including short replies like 'não', 'padrão', 'default', 'sem VRF', IP addresses, ASNs, router IDs, interfaces, prefixes). Saying 'no' to a technical option is 'answer', NOT 'cancel'",
 		},
 		{
 			Name:        "cancel",
-			Description: "Cancels, aborts, or abandons the current configuration build",
+			Description: "Explicitly asks to cancel, abort, or abandon the entire configuration build (e.g., 'cancelar', 'abortar', 'desisto', 'esquece a configuração')",
 		},
 		{
 			Name:        "aside",
-			Description: "Asks a side or conceptual question unrelated to answering the pending questions while keeping the build paused",
+			Description: "Asks an unrelated conceptual or educational question while keeping the build paused",
 		},
 	},
 }
@@ -123,11 +123,51 @@ var planResumeList = classifier.List{
 		},
 		{
 			Name:        "cancel",
-			Description: "Cancels, aborts, or abandons the current configuration build",
+			Description: "Explicitly asks to cancel, abort, or abandon the entire configuration build",
 		},
 		{
 			Name:        "aside",
-			Description: "Asks a side or conceptual question unrelated to approving or changing the plan while keeping the build paused",
+			Description: "Asks an unrelated conceptual or educational question unrelated to approving or changing the plan while keeping the build paused",
+		},
+	},
+}
+
+var failedStageWithPlanResumeList = classifier.List{
+	Name: "failed_stage_action",
+	Values: []classifier.Value{
+		{
+			Name:        "retry",
+			Description: "Asks to retry, resume, continue, or re-run the interrupted/failed Builder stage (e.g., 'tente novamente', 'continuar', 'retomar', 'aprovar')",
+		},
+		{
+			Name:        "revise",
+			Description: "Requests changes, additions, removals, or adjustments to the existing configuration plan before retrying",
+		},
+		{
+			Name:        "cancel",
+			Description: "Explicitly asks to cancel, abort, or abandon the entire configuration build",
+		},
+		{
+			Name:        "aside",
+			Description: "Asks an unrelated conceptual or educational question while keeping the failed build state intact for later retry",
+		},
+	},
+}
+
+var failedStageNoPlanResumeList = classifier.List{
+	Name: "failed_stage_action",
+	Values: []classifier.Value{
+		{
+			Name:        "retry",
+			Description: "Asks to retry, resume, continue, or re-run the interrupted/failed Builder stage (e.g., 'tente novamente', 'continuar', 'retomar')",
+		},
+		{
+			Name:        "cancel",
+			Description: "Explicitly asks to cancel, abort, or abandon the entire configuration build",
+		},
+		{
+			Name:        "aside",
+			Description: "Asks an unrelated conceptual or educational question while keeping the failed build state intact for later retry",
 		},
 	},
 }
@@ -184,11 +224,24 @@ func isApproveKeyword(input string) bool {
 	}
 }
 
+func isRetryKeyword(input string) bool {
+	switch normalizeCommand(input) {
+	case "tente novamente", "tentar novamente", "tenta de novo", "tente de novo",
+		"tentar de novo", "retry", "continuar", "retomar", "refazer", "reexecutar":
+		return true
+	default:
+		return false
+	}
+}
+
 func ownsRun(st agents.RunState, convID string) bool {
 	return strings.TrimSpace(st.ConversationID) == strings.TrimSpace(convID)
 }
 
 func stageStatusLabel(stageName string) string {
+	if strings.HasPrefix(stageName, agents.StageRender+" — ") {
+		return fmt.Sprintf("Builder: gerando configuração FRR (%s)", stageName)
+	}
 	switch stageName {
 	case agents.StageIntent:
 		return "Builder: analisando pedido (01-intent)"
@@ -226,8 +279,9 @@ func newBuilderWalker(builderAgent *agents.Agent, runStore *agents.RunStore, age
 }
 
 // interceptBuilderTurn verifica comandos explícitos do Builder (`status`,
-// `setup`) e retomadas de uma Run ativa em Checkpoint pertencente a esta
-// Conversa antes do roteamento normal.
+// `setup`) e retomadas de uma Run retomável (Checkpoint, failed_validation,
+// failed_stage ou running órfão) pertencente a esta Conversa antes do
+// roteamento normal.
 func interceptBuilderTurn(
 	ctx context.Context,
 	agent *agentapi.Agent,
@@ -263,7 +317,7 @@ func interceptBuilderTurn(
 		return Outcome{}, state, false, nil
 	}
 
-	resumable := runState.Status.IsPaused() || runState.Status == agents.RunStatusFailedValidation
+	resumable := runState.Status.IsResumable()
 	if !resumable {
 		return Outcome{}, state, false, nil
 	}
@@ -284,17 +338,94 @@ func interceptBuilderTurn(
 		return out, state, true, err
 	}
 
-	// Cancelamento explícito funciona em qualquer Checkpoint ou após falha de validação.
+	// Cancelamento explícito funciona em qualquer estado retomável.
 	if isCancelCommand(input) {
 		res, rErr := walker.Resume(ctx, agents.ResumeRequest{Action: agents.ResumeActionCancel})
 		out, fErr := finalizeWalkResult(agent, runStore, res, out, rErr)
 		return out, state, true, fErr
 	}
 
-	// Checkpoint 01-intent: classificação fechada (answer | cancel | aside).
+	// Falha recuperável em Stage (ou running órfão após queda do processo):
+	// fast-path determinístico + classificador fechado (nunca vaza ao Teacher).
+	if runState.Status == agents.RunStatusFailedStage || runState.Status == agents.RunStatusRunning {
+		hasPlan := runStore.HasArtifact(agents.StagePlan, "plan.md")
+		action := ""
+		switch {
+		case isRetryKeyword(input):
+			action = "retry"
+		case hasPlan && isApproveKeyword(input):
+			action = "retry"
+		default:
+			list := failedStageNoPlanResumeList
+			if hasPlan {
+				list = failedStageWithPlanResumeList
+			}
+			clsInput := formatFailedStageClassifierInput(runState, input)
+			cls, cErr := classifier.Do(ctx, clsInput, []classifier.List{list}, false, agent)
+			if cErr != nil {
+				out.Warnings = appendUniqueWarning(out.Warnings,
+					fmt.Sprintf("classificação de retomada após falha em %s falhou — tentando retomar o estágio: %v", runState.CurrentStage, cErr))
+				action = "retry"
+			} else if picked := cls[list.Name]; picked != "" {
+				action = picked
+			} else {
+				out.Warnings = appendUniqueWarning(out.Warnings,
+					fmt.Sprintf("classificação de retomada após falha em %s retornou vazio — tentando retomar o estágio", runState.CurrentStage))
+				action = "retry"
+			}
+		}
+
+		switch action {
+		case "cancel":
+			res, rErr := walker.Resume(ctx, agents.ResumeRequest{Action: agents.ResumeActionCancel})
+			out, fErr := finalizeWalkResult(agent, runStore, res, out, rErr)
+			return out, state, true, fErr
+		case "aside":
+			asideOut, asideState, asideErr := runTeacherAside(ctx, agent, transcript, input, state, cfg.thinkingFunc)
+			return asideOut, asideState, true, asideErr
+		case "revise":
+			if hasPlan {
+				res, rErr := walker.Resume(ctx, agents.ResumeRequest{
+					Action:  agents.ResumeActionRevise,
+					Message: input,
+				})
+				out, fErr := finalizeWalkResult(agent, runStore, res, out, rErr)
+				return out, state, true, fErr
+			}
+			fallthrough
+		default: // "retry"
+			res, rErr := walker.Resume(ctx, agents.ResumeRequest{
+				Action:  agents.ResumeActionRetry,
+				Message: input,
+			})
+			if errors.Is(rErr, agents.ErrInvalidNamedSelection) {
+				out.Text = fmt.Sprintf(
+					"Não foi possível retomar o plano porque `03-plan/example.md` aponta para um exemplo inválido: %v\n\nCorrija `03-plan/example.md` (ou use `none`) e tente novamente.",
+					rErr,
+				)
+				if res != nil {
+					out.Usage = res.Usage
+					out.ContextPeak = res.ContextPeak
+					out.Thinking = append(out.Thinking, res.Thinking...)
+					for _, w := range res.Warnings {
+						out.Warnings = appendUniqueWarning(out.Warnings, w)
+					}
+				}
+				return out, state, true, nil
+			}
+			out, fErr := finalizeWalkResult(agent, runStore, res, out, rErr)
+			return out, state, true, fErr
+		}
+	}
+
+	// Checkpoint 01-intent: classificação fechada (answer | cancel | aside)
+	// com o contexto das perguntas pendentes para que respostas curtas
+	// ("não", "padrão", "eth0") nunca sejam confundidas com cancel/aside.
 	if runState.Status == agents.RunStatusAwaitingAnswers && runState.Checkpoint == agents.StageIntent {
 		action := "answer"
-		cls, cErr := classifier.Do(ctx, input, []classifier.List{intentResumeList}, false, agent)
+		pendingQuestions, _ := runStore.ReadArtifactText(agents.StageIntent, "questions.md")
+		clsInput := formatIntentClassifierInput(pendingQuestions, input)
+		cls, cErr := classifier.Do(ctx, clsInput, []classifier.List{intentResumeList}, false, agent)
 		if cErr != nil {
 			out.Warnings = appendUniqueWarning(out.Warnings,
 				fmt.Sprintf("classificação de retomada em 01-intent falhou — tratando entrada como resposta às perguntas: %v", cErr))
@@ -326,7 +457,8 @@ func interceptBuilderTurn(
 	if isApproveKeyword(input) {
 		action = "approve"
 	} else {
-		cls, cErr := classifier.Do(ctx, input, []classifier.List{planResumeList}, false, agent)
+		clsInput := formatPlanClassifierInput(runState.Tech, input)
+		cls, cErr := classifier.Do(ctx, clsInput, []classifier.List{planResumeList}, false, agent)
 		if cErr != nil {
 			out.Warnings = appendUniqueWarning(out.Warnings,
 				fmt.Sprintf("classificação de retomada em 03-plan falhou — tratando entrada como revisão do plano: %v", cErr))
@@ -508,6 +640,7 @@ func resolveBuilderTech(
 	ctx context.Context,
 	agent *agentapi.Agent,
 	builderAgent *agents.Agent,
+	convCtx string,
 	input string,
 	filters rag.Filters,
 ) techResolution {
@@ -541,10 +674,18 @@ func resolveBuilderTech(
 		for _, tp := range packs {
 			values = append(values, classifier.Value{Name: tp.Slug, Description: tp.Covers})
 		}
-		cls, err := classifier.Do(ctx, input, []classifier.List{{Name: "tech", Values: values}}, false, agent)
-		if err == nil {
+		lists := []classifier.List{{Name: "tech", Values: values}}
+		if cls, err := classifier.Do(ctx, input, lists, false, agent); err == nil {
 			if slug, ok := hasInstalled(cls["tech"]); ok {
 				return techResolution{kind: techModePipeline, slug: slug}
+			}
+		}
+		if strings.TrimSpace(convCtx) != "" {
+			withHistory := fmt.Sprintf("Conversation history:\n%s\n\nCurrent user request:\n%s", convCtx, strings.TrimSpace(input))
+			if cls, err := classifier.Do(ctx, withHistory, lists, false, agent); err == nil {
+				if slug, ok := hasInstalled(cls["tech"]); ok {
+					return techResolution{kind: techModePipeline, slug: slug}
+				}
 			}
 		}
 	}
@@ -578,6 +719,7 @@ func resolveBuilderTech(
 func runBuilderPipeline(
 	ctx context.Context,
 	agent *agentapi.Agent,
+	transcript []history.Message,
 	input string,
 	state State,
 	out Outcome,
@@ -593,7 +735,8 @@ func runBuilderPipeline(
 		return out, state, true, nil
 	}
 
-	resTech := resolveBuilderTech(ctx, agent, builderAgent, input, out.Filters)
+	convCtx := formatBuilderConversationContext(transcript)
+	resTech := resolveBuilderTech(ctx, agent, builderAgent, convCtx, input, out.Filters)
 	switch resTech.kind {
 	case techModeFallback:
 		out.Warnings = appendUniqueWarning(out.Warnings, resTech.warning)
@@ -608,15 +751,22 @@ func runBuilderPipeline(
 		return out, state, false, err
 	}
 
-	if prev, loadErr := runStore.LoadState(); loadErr == nil && prev.Status.IsPaused() {
+	if prev, loadErr := runStore.LoadState(); loadErr == nil && prev.Status.IsResumable() {
+		where := prev.Checkpoint
+		if where == "" {
+			where = prev.CurrentStage
+		}
+		if where == "" {
+			where = string(prev.Status)
+		}
 		if !ownsRun(prev, cfg.conversationID) {
 			out.Warnings = appendUniqueWarning(out.Warnings,
-				fmt.Sprintf("Run anterior do Builder (%s, pausada em %s em outra conversa) foi substituída por uma nova Run (%s).",
-					prev.Tech, prev.Checkpoint, resTech.slug))
+				fmt.Sprintf("Run anterior do Builder (%s, %s em %s em outra conversa) foi substituída por uma nova Run (%s).",
+					prev.Tech, prev.Status, where, resTech.slug))
 		} else {
 			out.Warnings = appendUniqueWarning(out.Warnings,
-				fmt.Sprintf("Run anterior do Builder (%s, pausada em %s) foi substituída por uma nova Run (%s).",
-					prev.Tech, prev.Checkpoint, resTech.slug))
+				fmt.Sprintf("Run anterior do Builder (%s, %s em %s) foi substituída por uma nova Run (%s).",
+					prev.Tech, prev.Status, where, resTech.slug))
 		}
 	}
 
@@ -626,9 +776,10 @@ func runBuilderPipeline(
 	}
 
 	res, wErr := walker.Start(ctx, agents.StartRequest{
-		ConversationID: cfg.conversationID,
-		Tech:           resTech.slug,
-		Request:        input,
+		ConversationID:      cfg.conversationID,
+		Tech:                resTech.slug,
+		Request:             input,
+		ConversationContext: convCtx,
 	})
 	finalOut, fErr := finalizeWalkResult(agent, runStore, res, out, wErr)
 	return finalOut, state, false, fErr
@@ -666,59 +817,199 @@ func finalizeWalkResult(
 		return out, nil
 	}
 
-	notices, writtenPaths, reports := deliverToWorkspace(agent.Workspace(), res.RenderedFiles)
-	warnReports(&out, reports)
+	order := deliveryOrder(res.RenderedOrder, res.RenderedFiles)
+	notices, writtenPaths, reports := deliverToWorkspace(agent.Workspace(), res.RenderedFiles, order)
+	if len(reports) == 1 && isConsolidatedRootRefusal(reports[0]) {
+		out.Warnings = appendUniqueWarning(out.Warnings,
+			"não gravou os arquivos no Workspace: "+filetools.Reason(reports[0].Err))
+	} else {
+		warnReports(&out, reports)
+	}
 
-	if len(writtenPaths) > 0 && runStore != nil {
+	if runStore != nil {
 		st := res.State
-		st.WorkspaceFiles = writtenPaths
+		if writtenPaths == nil {
+			st.WorkspaceFiles = []string{}
+		} else {
+			st.WorkspaceFiles = writtenPaths
+		}
 		if err := runStore.SaveState(&st); err != nil {
 			log.Warn("falha ao registrar arquivos entregues em run.json", "err", err)
 		}
 	}
 
-	out.Text = composeFinalBuilderReply(notices, len(reports) > 0, res.RenderedFiles, res.Review)
+	// Nota informativa de sobra de topologia oposta (NUNCA Aviso em out.Warnings).
+	var leftovers []string
+	if len(reports) == 0 && len(writtenPaths) > 0 {
+		leftovers = detectOppositeTopologyLeftovers(agent.Workspace(), order)
+	}
+
+	out.Text = composeFinalBuilderReply(notices, leftovers, len(reports) > 0, res.RenderedFiles, order, res.Review)
 	return out, nil
 }
 
-func orderedRenderedNames(files map[string]string) []string {
-	priority := []string{"frr.conf", "daemons", "vtysh.conf"}
-	var out []string
-	seen := make(map[string]bool, len(files))
-	for _, name := range priority {
-		if _, ok := files[name]; ok {
-			out = append(out, name)
-			seen[name] = true
-		}
+func isConsolidatedRootRefusal(rep tools.Report) bool {
+	if rep.Path != "" || rep.Err == nil {
+		return false
 	}
-	var rest []string
-	for name := range files {
-		if !seen[name] {
-			rest = append(rest, name)
-		}
-	}
-	slices.Sort(rest)
-	return append(out, rest...)
+	return errors.Is(rep.Err, filetools.ErrNoWorkspace) ||
+		errors.Is(rep.Err, filetools.ErrWorkspaceGone) ||
+		errors.Is(rep.Err, filetools.ErrReadOnlyRoot)
 }
 
-func deliverToWorkspace(workspace string, rendered map[string]string) (notices []string, writtenPaths []string, reports []tools.Report) {
-	names := orderedRenderedNames(rendered)
-	for _, name := range names {
-		wr, rep := tools.WriteWorkspaceFile(workspace, name, rendered[name])
-		if rep != nil {
-			reports = append(reports, *rep)
-			if errors.Is(rep.Err, filetools.ErrNoWorkspace) || errors.Is(rep.Err, filetools.ErrWorkspaceGone) {
-				break
+func deliveryOrder(preferred []string, files map[string]string) []string {
+	if len(preferred) == 0 {
+		return orderedRenderedNames(files)
+	}
+	seen := make(map[string]bool, len(files))
+	out := make([]string, 0, len(files))
+	for _, name := range preferred {
+		if _, ok := files[name]; ok && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	if len(out) < len(files) {
+		for _, name := range orderedRenderedNames(files) {
+			if !seen[name] {
+				seen[name] = true
+				out = append(out, name)
 			}
+		}
+	}
+	return out
+}
+
+func orderedRenderedNames(files map[string]string) []string {
+	fileRank := func(base string) int {
+		switch base {
+		case "frr.conf":
+			return 0
+		case "daemons":
+			return 1
+		case "vtysh.conf":
+			return 2
+		default:
+			return 3
+		}
+	}
+
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	slices.SortFunc(names, func(a, b string) int {
+		aIsReadme := a == "README.md"
+		bIsReadme := b == "README.md"
+		if aIsReadme != bIsReadme {
+			if aIsReadme {
+				return 1
+			}
+			return -1
+		}
+		aDir, aBase := splitSlashPath(a)
+		bDir, bBase := splitSlashPath(b)
+		if aDir != bDir {
+			return strings.Compare(aDir, bDir)
+		}
+		ra, rb := fileRank(aBase), fileRank(bBase)
+		if ra != rb {
+			return ra - rb
+		}
+		return strings.Compare(aBase, bBase)
+	})
+	return names
+}
+
+func splitSlashPath(p string) (dir, base string) {
+	p = strings.ReplaceAll(p, `\`, "/")
+	if idx := strings.LastIndex(p, "/"); idx >= 0 {
+		return p[:idx], p[idx+1:]
+	}
+	return "", p
+}
+
+func deliverToWorkspace(workspace string, rendered map[string]string, order []string) (notices []string, writtenPaths []string, reports []tools.Report) {
+	if len(order) == 0 {
+		order = orderedRenderedNames(rendered)
+	}
+	batch := make([]tools.WorkspaceBatchFile, 0, len(order))
+	for _, name := range order {
+		content, ok := rendered[name]
+		if !ok {
 			continue
 		}
+		batch = append(batch, tools.WorkspaceBatchFile{
+			Path:    name,
+			Content: content,
+		})
+	}
+	results, reports := tools.WriteWorkspaceBatch(workspace, batch)
+	for _, wr := range results {
 		notices = append(notices, wr.Notice)
 		writtenPaths = append(writtenPaths, wr.Path)
 	}
 	return notices, writtenPaths, reports
 }
 
-func composeFinalBuilderReply(notices []string, hadWriteFailure bool, rendered map[string]string, review string) string {
+// detectOppositeTopologyLeftovers inspeciona apenas a raiz do Workspace após
+// gravação bem-sucedida para sinalizar arquivos pré-existentes de uma topologia
+// oposta (multi encontrando frr.conf/daemons/vtysh.conf na raiz; single
+// encontrando <dir>/frr.conf em subpastas imediatas não ocultas). O resultado
+// vira nota informativa no texto final — NUNCA Aviso em Outcome.Warnings.
+func detectOppositeTopologyLeftovers(workspace string, deliveredOrder []string) []string {
+	if strings.TrimSpace(workspace) == "" {
+		return nil
+	}
+	isMulti := false
+	isSingle := false
+	for _, rel := range deliveredOrder {
+		dir, base := splitSlashPath(rel)
+		if dir != "" && base == "frr.conf" {
+			isMulti = true
+		} else if dir == "" && base == "frr.conf" {
+			isSingle = true
+		}
+	}
+
+	var leftovers []string
+	switch {
+	case isMulti:
+		for _, candidate := range []string{"frr.conf", "daemons", "vtysh.conf"} {
+			info, err := os.Stat(filepath.Join(workspace, candidate))
+			if err == nil && !info.IsDir() {
+				leftovers = append(leftovers, candidate)
+			}
+		}
+	case isSingle:
+		entries, err := os.ReadDir(workspace)
+		if err != nil {
+			return nil
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if !entry.IsDir() || strings.HasPrefix(name, ".") {
+				continue
+			}
+			info, sErr := os.Stat(filepath.Join(workspace, name, "frr.conf"))
+			if sErr == nil && !info.IsDir() {
+				leftovers = append(leftovers, name+"/frr.conf")
+			}
+		}
+		slices.Sort(leftovers)
+	}
+	return leftovers
+}
+
+func safeCodeFence(content string) string {
+	fence := "```"
+	for strings.Contains(content, fence) {
+		fence += "`"
+	}
+	return fence
+}
+
+func composeFinalBuilderReply(notices, leftovers []string, hadWriteFailure bool, rendered map[string]string, order []string, review string) string {
 	var b strings.Builder
 
 	if len(notices) > 0 {
@@ -726,23 +1017,42 @@ func composeFinalBuilderReply(notices []string, hadWriteFailure bool, rendered m
 			b.WriteString(n)
 			b.WriteString("\n")
 		}
+		if len(leftovers) > 0 {
+			quoted := make([]string, len(leftovers))
+			for i, p := range leftovers {
+				quoted[i] = "`" + p + "`"
+			}
+			fmt.Fprintf(&b, "\nNota: foram encontrados arquivos pré-existentes de outra topologia no Workspace que não foram removidos automaticamente: %s.\n",
+				strings.Join(quoted, ", "))
+		}
 	} else if hadWriteFailure {
 		b.WriteString("Nenhum arquivo foi gravado no Workspace (os artefatos concluídos permanecem salvos na Run tree).\n")
 	}
 
-	for _, name := range orderedRenderedNames(rendered) {
-		content := strings.TrimRight(rendered[name], "\n")
+	if len(order) == 0 {
+		order = orderedRenderedNames(rendered)
+	}
+	for _, name := range order {
+		raw, ok := rendered[name]
+		if !ok {
+			continue
+		}
+		content := strings.TrimRight(raw, "\n")
 		if b.Len() > 0 {
 			b.WriteString("\n")
 		}
+		_, base := splitSlashPath(name)
 		lang := ""
-		switch name {
-		case "frr.conf", "vtysh.conf":
+		switch {
+		case base == "frr.conf" || base == "vtysh.conf":
 			lang = "frr"
-		case "daemons":
+		case base == "daemons":
 			lang = "ini"
+		case strings.HasSuffix(strings.ToLower(base), ".md"):
+			lang = "markdown"
 		}
-		fmt.Fprintf(&b, "**`%s`**\n\n```%s\n%s\n```\n", name, lang, content)
+		fence := safeCodeFence(content)
+		fmt.Fprintf(&b, "**`%s`**\n\n%s%s\n%s\n%s\n", name, fence, lang, content, fence)
 	}
 
 	if rev := strings.TrimSpace(review); rev != "" {
@@ -761,4 +1071,108 @@ func appendUniqueWarning(list []string, w string) []string {
 		return list
 	}
 	return append(list, w)
+}
+
+const (
+	maxBuilderHistoryMessages = 12
+	maxBuilderHistoryChars    = 8000
+	maxBuilderUserMsgChars    = 3000
+	maxBuilderAgentMsgChars   = 1800
+)
+
+func formatBuilderConversationContext(transcript []history.Message) string {
+	if len(transcript) == 0 {
+		return ""
+	}
+
+	var entries []string
+	totalChars := 0
+	for i := len(transcript) - 1; i >= 0 && len(entries) < maxBuilderHistoryMessages; i-- {
+		m := transcript[i]
+		if m.Status == history.StatusError || m.Role == history.RoleRepair {
+			continue
+		}
+		text := strings.TrimSpace(stripRecoveredContext(m.Content))
+		if text == "" {
+			continue
+		}
+
+		role := "User"
+		limit := maxBuilderUserMsgChars
+		if m.Role == history.RoleAgent {
+			role = "Assistant"
+			limit = maxBuilderAgentMsgChars
+		}
+		entry := role + ": " + truncateRunes(text, limit)
+		entryLen := len([]rune(entry))
+		if totalChars > 0 && totalChars+entryLen+2 > maxBuilderHistoryChars {
+			break
+		}
+		entries = append(entries, entry)
+		totalChars += entryLen + 2
+	}
+
+	if len(entries) == 0 {
+		return ""
+	}
+	slices.Reverse(entries)
+	return strings.Join(entries, "\n\n")
+}
+
+func stripRecoveredContext(s string) string {
+	const openTag = "<recovered_context>"
+	const closeTag = "</recovered_context>"
+	for {
+		start := strings.Index(s, openTag)
+		if start < 0 {
+			break
+		}
+		endRel := strings.Index(s[start:], closeTag)
+		if endRel < 0 {
+			s = s[:start]
+			break
+		}
+		s = s[:start] + s[start+endRel+len(closeTag):]
+	}
+	return strings.TrimSpace(s)
+}
+
+func truncateRunes(s string, max int) string {
+	runes := []rune(s)
+	if max <= 0 || len(runes) <= max {
+		return s
+	}
+	return strings.TrimSpace(string(runes[:max])) + "\n...(truncated)"
+}
+
+func formatIntentClassifierInput(pendingQuestions, input string) string {
+	q := strings.TrimSpace(pendingQuestions)
+	in := strings.TrimSpace(input)
+	if q == "" {
+		return in
+	}
+	return fmt.Sprintf("Pending questions from the FRR Builder:\n%s\n\nUser reply:\n%s", q, in)
+}
+
+func formatPlanClassifierInput(tech, input string) string {
+	in := strings.TrimSpace(input)
+	if strings.TrimSpace(tech) == "" {
+		return in
+	}
+	return fmt.Sprintf("The FRR Builder just presented a %s configuration plan awaiting approval or revision.\n\nUser reply:\n%s", tech, in)
+}
+
+func formatFailedStageClassifierInput(st agents.RunState, input string) string {
+	in := strings.TrimSpace(input)
+	stage := st.CurrentStage
+	if stage == "" {
+		stage = string(st.Status)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "The FRR Builder %s run was interrupted or failed during stage %s and is preserved for recovery.", st.Tech, stage)
+	if errMsg := strings.TrimSpace(st.LastError); errMsg != "" {
+		fmt.Fprintf(&b, "\nLast error: %s", truncateRunes(errMsg, 300))
+	}
+	fmt.Fprintf(&b, "\n\nUser reply:\n%s", in)
+	return b.String()
 }

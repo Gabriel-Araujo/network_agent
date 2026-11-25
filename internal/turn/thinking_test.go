@@ -12,6 +12,7 @@ import (
 
 	agentapi "github.com/Gabriel-Araujo/network_agent/internal/agent"
 	"github.com/Gabriel-Araujo/network_agent/internal/agent/rag"
+	"github.com/Gabriel-Araujo/network_agent/internal/config"
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
 )
@@ -21,6 +22,7 @@ import (
 // Mermaid em elementos separados (nunca mesclados) e dispara WithThinkingFunc
 // em tempo real.
 func TestRunCollectsThinkingFromSingleTurnAndMermaidRecheck(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
 	stubRetrieval(t, []rag.Result{{Query: "q", Protocol: "bgp"}}, nil)
 
 	var responseCalls int

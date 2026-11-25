@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -367,10 +368,10 @@ func (a *App) AskAgent(convID, prompt string) (history.Conversation, error) {
 	a.saveTurnState(convID, state)
 	logTurn(convID, out)
 
-	if err != nil {
-		return a.recordFailedTurn(convID, err, out.Warnings, out.Thinking)
-	}
 	elapsed := time.Since(started)
+	if err != nil {
+		return a.recordFailedTurn(convID, err, out, elapsed, window)
+	}
 	win := <-window
 
 	// Usage fica na mensagem do agente: o Store é append-only e a mensagem do
@@ -378,9 +379,9 @@ func (a *App) AskAgent(convID, prompt string) (history.Conversation, error) {
 	agentMsg := history.Message{
 		ID:        uuid.NewString(),
 		Role:      history.RoleAgent,
-		Content:   out.Text,
 		Time:      history.NowStamp(),
 		Status:    history.StatusDone,
+		Content:   out.Text,
 		ElapsedMs: int(elapsed.Milliseconds()),
 		Usage:     projectUsage(out.Usage, win, out.ContextPeak),
 		Subagent:  out.Subagent,
@@ -419,28 +420,149 @@ func (a *App) AskAgent(convID, prompt string) (history.Conversation, error) {
 	return history.ProjectConversation(conv), nil
 }
 
-// recordFailedTurn grava o turno que falhou: a resposta do agente vira uma
-// mensagem de status error com o AgentError montado no Go, e a conversa volta
-// como ficou no disco — o front-end mostra o erro pela mensagem. Se nem isso o
-// disco aceitar, o erro de disco é o que sobe.
-//
-// Os avisos de degradação e eventuais sessões de Thinking já produzidas vão
-// junto: o turno pode ter raciocinado ou degradado antes de a chamada ao LLM
-// matar o turno, e isso fica visível ao usuário sem entrar no replay.
-func (a *App) recordFailedTurn(convID string, cause error, warnings []string, thinking []history.ThinkingSession) (history.Conversation, error) {
-	conv, err := a.store.Append(convID, history.Message{
-		ID:       uuid.NewString(),
-		Role:     history.RoleAgent,
-		Time:     history.NowStamp(),
-		Status:   history.StatusError,
-		Warnings: warnings,
-		Thinking: thinking,
-		Error: &history.AgentError{
+// windowProbeTimeout limita a espera pela sonda assíncrona de ContextWindow em
+// turnos que falharam mas já acumularam tokens (ex.: falha no meio do Builder).
+var windowProbeTimeout = 500 * time.Millisecond
+
+// classifyTurnError traduz a causa de um turno falho em um AgentError preciso
+// (what/why/next) sem exigir mudanças no frontend. Falhas estruturadas do
+// Builder (*agents.StageError) distinguem erro de formato/auditoria, provedor,
+// operacional e cancelamento/interrupção; erros de contrato/estado do Walker
+// recebem orientação de status/cancelamento; demais falhas recaem no diagnóstico
+// genérico de provedor.
+func classifyTurnError(cause error) *history.AgentError {
+	if cause == nil {
+		return &history.AgentError{
 			What: "O provedor não completou o turno",
-			Why:  cause.Error(),
+			Why:  "",
 			Next: "Confira se o provedor está no ar e se o modelo configurado existe; depois reenvie a mensagem.",
-		},
-	})
+		}
+	}
+
+	var stageErr *agents.StageError
+	if errors.As(cause, &stageErr) {
+		scope := stageErr.Stage
+		if strings.TrimSpace(stageErr.Device) != "" {
+			scope = fmt.Sprintf("%s (%s)", stageErr.Stage, stageErr.Device)
+		}
+		why := stageErr.Error()
+		if stageErr.Cause != nil {
+			why = stageErr.Cause.Error()
+		}
+		planHint := ""
+		if stageErr.HasPlan {
+			planHint = ", peça um ajuste no plano"
+		}
+
+		switch stageErr.Kind {
+		case agents.StageFailureFormat, agents.StageFailureAudit:
+			next := "Revise o pedido ou digite \"status\" para verificar a Run."
+			if stageErr.Recoverable {
+				next = fmt.Sprintf("A Run foi preservada. Envie \"tente novamente\" para retomar deste estágio%s ou digite \"cancelar\".", planHint)
+			}
+			return &history.AgentError{
+				What: "O Builder não concluiu o estágio " + scope,
+				Why:  why,
+				Next: next,
+			}
+
+		case agents.StageFailureLLM:
+			return &history.AgentError{
+				What: fmt.Sprintf("O provedor falhou durante o estágio %s do Builder", scope),
+				Why:  why,
+				Next: fmt.Sprintf("Confira se o provedor está no ar e se o modelo configurado responde; depois envie \"tente novamente\" para retomar deste estágio sem perder o progresso%s ou digite \"cancelar\".", planHint),
+			}
+
+		case agents.StageFailureOperational:
+			next := fmt.Sprintf("Corrija a causa operacional e envie \"tente novamente\" para retomar deste estágio%s ou digite \"cancelar\".", planHint)
+			if stageErr.Stage == agents.StageValidate {
+				next = fmt.Sprintf("Confira o ambiente de Carga em daemon (container/Podman) e depois envie \"tente novamente\" para retomar deste estágio%s ou digite \"cancelar\".", planHint)
+			}
+			return &history.AgentError{
+				What: fmt.Sprintf("Falha operacional no estágio %s do Builder", scope),
+				Why:  why,
+				Next: next,
+			}
+
+		case agents.StageFailureCanceled, agents.StageFailureInterrupted:
+			return &history.AgentError{
+				What: fmt.Sprintf("Execução do estágio %s do Builder interrompida", scope),
+				Why:  why,
+				Next: fmt.Sprintf("A Run foi preservada. Envie \"tente novamente\" para retomar deste estágio%s ou digite \"cancelar\".", planHint),
+			}
+
+		default:
+			next := "Revise o pedido ou digite \"status\" para verificar a Run."
+			if stageErr.Recoverable {
+				next = fmt.Sprintf("A Run foi preservada. Envie \"tente novamente\" para retomar deste estágio%s ou digite \"cancelar\".", planHint)
+			}
+			return &history.AgentError{
+				What: "O Builder não concluiu o estágio " + scope,
+				Why:  why,
+				Next: next,
+			}
+		}
+	}
+
+	if errors.Is(cause, agents.ErrInvalidResume) ||
+		errors.Is(cause, agents.ErrInvalidContract) ||
+		errors.Is(cause, agents.ErrInvalidRun) {
+		return &history.AgentError{
+			What: "Não foi possível continuar a Run do Builder",
+			Why:  cause.Error(),
+			Next: "Digite \"status\" para inspecionar o estado da Run ou \"cancelar\" para encerrá-la e iniciar outra.",
+		}
+	}
+
+	return &history.AgentError{
+		What: "O provedor não completou o turno",
+		Why:  cause.Error(),
+		Next: "Confira se o provedor está no ar e se o modelo configurado existe; depois reenvie a mensagem.",
+	}
+}
+
+func hasReportedUsage(u responses.ResponseUsage) bool {
+	return u.JSON.InputTokens.Valid() || u.JSON.OutputTokens.Valid() || u.JSON.TotalTokens.Valid()
+}
+
+// recordFailedTurn grava o turno que falhou: a resposta do agente vira uma
+// mensagem de status error com o AgentError classificado no Go, e a conversa
+// volta como ficou no disco — o front-end mostra o erro pela mensagem. Se nem
+// isso o disco aceitar, o erro de disco é o que sobe.
+//
+// Telemetria já produzida (Subagent, ElapsedMs, Warnings, Thinking e Usage
+// parcial quando há tokens reportados) vai junto: o turno pode ter avançado
+// por vários estágios antes de falhar, e isso fica visível ao usuário sem
+// entrar no replay (StatusError fica fora de history.ProjectTranscript).
+func (a *App) recordFailedTurn(convID string, cause error, out turn.Outcome, elapsed time.Duration, window <-chan contextWindow) (history.Conversation, error) {
+	msg := history.Message{
+		ID:        uuid.NewString(),
+		Role:      history.RoleAgent,
+		Time:      history.NowStamp(),
+		Status:    history.StatusError,
+		Subagent:  out.Subagent,
+		ElapsedMs: int(elapsed.Milliseconds()),
+		Warnings:  out.Warnings,
+		Thinking:  out.Thinking,
+		Error:     classifyTurnError(cause),
+	}
+	if hasReportedUsage(out.Usage) {
+		var win contextWindow
+		if window != nil {
+			timer := time.NewTimer(windowProbeTimeout)
+			select {
+			case win = <-window:
+			case <-timer.C:
+			}
+			timer.Stop()
+		}
+		msg.Usage = projectUsage(out.Usage, win, out.ContextPeak)
+		if msg.Usage != nil {
+			msg.Tokens = msg.Usage.Output
+		}
+	}
+
+	conv, err := a.store.Append(convID, msg)
 	if err != nil {
 		log.Error("falha ao gravar o turno que falhou", "conv", convID, "err", err, "cause", cause)
 		return history.Conversation{}, errHistory(err)
@@ -457,8 +579,7 @@ func (a *App) recordFailedTurn(convID string, cause error, warnings []string, th
 // sondagem do modelo ativo (ContextWindow), para o medidor não exibir um número
 // declarado como se fosse medido.
 func projectUsage(u responses.ResponseUsage, win contextWindow, contextPeak ...int64) *history.TokenUsage {
-	in, out, total := u.JSON.InputTokens, u.JSON.OutputTokens, u.JSON.TotalTokens
-	if !in.Valid() && !out.Valid() && !total.Valid() {
+	if !hasReportedUsage(u) {
 		return nil
 	}
 	used := u.InputTokens

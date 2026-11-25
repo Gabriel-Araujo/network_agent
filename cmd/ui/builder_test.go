@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -123,6 +124,21 @@ func (f *uiBuilderFakeProvider) handler(w http.ResponseWriter, r *http.Request) 
 			"total_tokens":  canned.inputTokens + canned.outputTokens,
 		},
 	}
+	var reqMeta struct {
+		Stream bool `json:"stream"`
+	}
+	_ = json.Unmarshal([]byte(body), &reqMeta)
+	if reqMeta.Stream {
+		respBytes, _ := json.Marshal(resp)
+		deltaBytes, _ := json.Marshal(map[string]any{
+			"type":  "response.output_text.delta",
+			"delta": canned.text,
+		})
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintf(w, "event: response.output_text.delta\ndata: %s\n\n", deltaBytes)
+		_, _ = fmt.Fprintf(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":%s}\n\n", respBytes)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
 }
@@ -183,8 +199,8 @@ const (
 {
   "objective": "Configure eBGP on r1",
   "devices": [
-    {"label": "r1", "role": "edge", "platform": "FRR", "daemons": ["zebra", "bgpd"]},
-    {"label": "isp1", "role": "upstream", "platform": "peer", "daemons": []}
+    {"label": "r1", "role": "edge", "platform": "FRR", "managed": true, "daemons": ["zebra", "bgpd"]},
+    {"label": "isp1", "role": "upstream", "platform": "peer", "managed": false, "daemons": []}
   ],
   "sessions": [
     {"from": "r1", "to": "isp1", "type": "eBGP", "local_as": 65001, "remote_as": 65002}
@@ -198,7 +214,7 @@ const (
 	uiCannedIntentIncomplete = `<artifact path="brief.json">
 {
   "objective": "Configure eBGP on r1",
-  "devices": [{"label": "r1", "role": "edge", "platform": "FRR", "daemons": ["zebra", "bgpd"]}],
+  "devices": [{"label": "r1", "role": "edge", "platform": "FRR", "managed": true, "daemons": ["zebra", "bgpd"]}],
   "sessions": [],
   "known_facts": [],
   "assumptions": []
@@ -213,7 +229,7 @@ const (
 # Plano BGP r1
 
 ## Files touched
-- frr.conf
+- ` + "`frr.conf`" + ` — configuração integrada FRR do roteador r1.
 
 ## Daemons
 - zebra
@@ -275,16 +291,32 @@ end
 
 ASSUMPTIONS:
 - Sessao eBGP pronta.
+
+RISKS:
+- None.
+</artifact>
+<artifact path="README.md">
+# FRR Configuration Guide — r1
+
+## Files
+- ` + "`frr.conf`" + ` -> ` + "`/etc/frr/frr.conf`" + ` on ` + "`r1`" + `
+
+## Apply
+` + "```bash" + `
+frr-reload.py --test /etc/frr/frr.conf
+frr-reload.py --reload /etc/frr/frr.conf
+vtysh -c "show bgp summary"
+` + "```" + `
 </artifact>`
 )
 
 // TestUIBuilderConversationIsolationUsageAndStatus prova na ponta do App (UI):
-// 1. Conversa A inicia Run do Builder e pausa no Checkpoint 03-plan;
-// 2. Conversa B conversa normalmente com teacher, modifier e illustrator sem
-//    ser interceptada pela Run pausada de A;
-// 3. Conversa A aprova, grava frr.conf no Workspace, emite eventos agent:status
-//    por etapa e persiste TokenUsage com Input/Output/Total somados e
-//    ContextUsed igual ao pico (ContextPeak), não à soma entre estágios.
+//  1. Conversa A inicia Run do Builder e pausa no Checkpoint 03-plan;
+//  2. Conversa B conversa normalmente com teacher, modifier e illustrator sem
+//     ser interceptada pela Run pausada de A;
+//  3. Conversa A aprova, grava frr.conf no Workspace, emite eventos agent:status
+//     por etapa e persiste TokenUsage com Input/Output/Total somados e
+//     ContextUsed igual ao pico (ContextPeak), não à soma entre estágios.
 func TestUIBuilderConversationIsolationUsageAndStatus(t *testing.T) {
 	workspace := t.TempDir()
 	prov := &uiBuilderFakeProvider{
@@ -518,5 +550,106 @@ func TestProjectUsagePrefersContextPeakOverSum(t *testing.T) {
 
 	if gotNil := projectUsage(responses.ResponseUsage{}, win, 1400); gotNil != nil {
 		t.Errorf("empty usage with peak = %+v, want nil", gotNil)
+	}
+}
+
+// TestUIBuilderStageFailureClassificationTelemetryAndRetry prova na ponta da UI:
+//  1. Uma falha de formato em 04-render persiste StatusError com o diagnóstico do
+//     Builder (nunca atribuindo ao provedor), preserva Subagent="builder" e Usage;
+//  2. run.json fica em RunStatusFailedStage (04-render);
+//  3. Enviar "tente novamente" retoma a Run pelo Walker, conclui 04-render +
+//     05-validate + 06-review e grava frr.conf + README.md no Workspace.
+func TestUIBuilderStageFailureClassificationTelemetryAndRetry(t *testing.T) {
+	workspace := t.TempDir()
+	prov := &uiBuilderFakeProvider{
+		windowBody: windowBodyLMStudio,
+		routeByInput: func(body string) string {
+			return `{"subagent":"builder"}`
+		},
+		responses: []uiCannedResp{
+			// Turno 1: 01-intent + 03-plan -> pausa em awaiting_approval
+			{text: uiCannedIntentComplete, inputTokens: 400, outputTokens: 40},
+			{text: uiCannedPlan, inputTokens: 900, outputTokens: 90},
+			// Turno 2 ("aprovar"): 3 tentativas inválidas em 04-render -> StageError(StageFailureFormat)
+			{text: "sem envelope algum 1", inputTokens: 1200, outputTokens: 30},
+			{text: "sem envelope algum 2", inputTokens: 1300, outputTokens: 35},
+			{text: "sem envelope algum 3", inputTokens: 1400, outputTokens: 40},
+			// Turno 3 ("tente novamente"): retoma 04-render + 06-review -> completed
+			{text: uiCannedRender, inputTokens: 1500, outputTokens: 110},
+			{text: uiCannedReview, inputTokens: 800, outputTokens: 60},
+		},
+	}
+
+	app, _ := novoAppBuilderOffline(t, prov, workspace)
+	conv, err := app.CreateConversation("Builder falha e retry")
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+
+	// Turno 1: gera plano e pausa.
+	if _, err := app.AskAgent(conv.ID, "Crie BGP r1 AS 65001 peer 198.51.100.2 AS 65002"); err != nil {
+		t.Fatalf("AskAgent 1: %v", err)
+	}
+
+	// Turno 2: aprova, falha no 04-render por formato.
+	resFail, err := app.AskAgent(conv.ID, "aprovar")
+	if err != nil {
+		t.Fatalf("AskAgent 2 (aprovar): %v", err)
+	}
+	failMsg := resFail.Messages[len(resFail.Messages)-1]
+	if failMsg.Status != history.StatusError || failMsg.Error == nil {
+		t.Fatalf("expected StatusError after 04-render failure, got %+v", failMsg)
+	}
+	if failMsg.Subagent != "builder" {
+		t.Errorf("failMsg.Subagent = %q, want builder", failMsg.Subagent)
+	}
+	if !strings.HasPrefix(failMsg.Error.What, "O Builder não concluiu o estágio 04-render") {
+		t.Errorf("failMsg.Error.What = %q, want Builder stage error (not provider)", failMsg.Error.What)
+	}
+	if !strings.Contains(failMsg.Error.Next, "tente novamente") || !strings.Contains(failMsg.Error.Next, "ajuste no plano") {
+		t.Errorf("failMsg.Error.Next = %q, want retry + plan hint", failMsg.Error.Next)
+	}
+	if failMsg.Usage == nil {
+		t.Fatal("failMsg.Usage = nil, want preserved partial usage from failed stage")
+	}
+	if failMsg.Usage.Input != 3900 || failMsg.Usage.Output != 105 || failMsg.Usage.Total != 4005 {
+		t.Errorf("failMsg.Usage = %+v, want Input=3900 Output=105 Total=4005", *failMsg.Usage)
+	}
+	if failMsg.Usage.ContextUsed != 1400 {
+		t.Errorf("failMsg.Usage.ContextUsed = %d, want peak 1400", failMsg.Usage.ContextUsed)
+	}
+	if failMsg.Tokens != 105 {
+		t.Errorf("failMsg.Tokens = %d, want 105", failMsg.Tokens)
+	}
+
+	runStore, err := agents.OpenRunStore("builder")
+	if err != nil {
+		t.Fatalf("OpenRunStore: %v", err)
+	}
+	stFail, err := runStore.LoadState()
+	if err != nil {
+		t.Fatalf("LoadState failed: %v", err)
+	}
+	if stFail.Status != agents.RunStatusFailedStage || stFail.CurrentStage != agents.StageRender {
+		t.Fatalf("RunState after failure = %+v, want failed_stage at 04-render", stFail)
+	}
+
+	// Turno 3: "tente novamente" retoma naturalmente no Walker e conclui.
+	resOK, err := app.AskAgent(conv.ID, "tente novamente")
+	if err != nil {
+		t.Fatalf("AskAgent 3 (tente novamente): %v", err)
+	}
+	okMsg := resOK.Messages[len(resOK.Messages)-1]
+	if okMsg.Status != history.StatusDone || okMsg.Subagent != "builder" {
+		t.Fatalf("expected StatusDone builder after retry, got status=%q subagent=%q err=%+v", okMsg.Status, okMsg.Subagent, okMsg.Error)
+	}
+	if len(okMsg.Warnings) != 0 {
+		t.Errorf("successful delivery must not emit Warnings, got %v", okMsg.Warnings)
+	}
+	if _, err := os.Stat(filepath.Join(workspace, "frr.conf")); err != nil {
+		t.Errorf("frr.conf missing after retry: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workspace, "README.md")); err != nil {
+		t.Errorf("README.md missing after retry: %v", err)
 	}
 }

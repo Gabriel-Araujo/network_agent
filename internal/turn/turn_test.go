@@ -216,6 +216,7 @@ func newFakeAgent(t *testing.T, f *fakeLLM) *agentapi.Agent {
 // prompt ForSubagent mounts.
 func newFakeAgentIn(t *testing.T, f *fakeLLM, workspace string) *agentapi.Agent {
 	t.Helper()
+	t.Cleanup(config.SetDir(t.TempDir()))
 	ts := f.start(t)
 	client := openai.NewClient(option.WithBaseURL(ts.URL), option.WithAPIKey("test-key"))
 	return agentapi.Init(client, "", "", "test-model", 0, nil, "", workspace)

@@ -189,7 +189,7 @@ func Run(ctx context.Context, agent *agentapi.Agent, transcript []history.Messag
 	}
 
 	if routed, _ := routedName(routing, routingErr, out.Filters); routed == builderSubagentName {
-		bOut, bState, fallbackSingleTurn, bErr := runBuilderPipeline(ctx, agent, input, state, out, cfg)
+		bOut, bState, fallbackSingleTurn, bErr := runBuilderPipeline(ctx, agent, transcript, input, state, out, cfg)
 		if !fallbackSingleTurn {
 			return bOut, bState, bErr
 		}

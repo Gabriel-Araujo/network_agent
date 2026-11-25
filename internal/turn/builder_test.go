@@ -3,6 +3,7 @@ package turn
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,7 @@ import (
 	"github.com/Gabriel-Araujo/network_agent/internal/agents"
 	"github.com/Gabriel-Araujo/network_agent/internal/config"
 	"github.com/Gabriel-Araujo/network_agent/internal/frr/validate"
+	"github.com/Gabriel-Araujo/network_agent/internal/history"
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
 	"github.com/openai/openai-go/v3/packages/respjson"
@@ -36,20 +38,24 @@ type cannedStageResp struct {
 // classificada (subagent, filters, intent_action, plan_action, tech) e
 // devolvendo envelopes <artifact> com telemetria por etapa em /responses.
 type builderFakeLLM struct {
-	mu              sync.Mutex
-	subagentReply   string
-	filtersReply    string
-	intentAction    string
-	planAction      string
-	techReply       string
-	stageResponses  []cannedStageResp
-	stageBodies     [][]byte
-	responseCalls   int
-	chatCalls       int
-	routingCalls    int
-	filterCalls     int
-	resumeCalls     int
-	techCalls       int
+	mu                 sync.Mutex
+	subagentReply      string
+	filtersReply       string
+	intentAction       string
+	planAction         string
+	failedStageAction  string
+	failFailedStageCls bool
+	techReply          string
+	stageResponses     []cannedStageResp
+	stageBodies        [][]byte
+	chatBodies         [][]byte
+	techReplies        []string
+	responseCalls      int
+	chatCalls          int
+	routingCalls       int
+	filterCalls        int
+	resumeCalls        int
+	techCalls          int
 }
 
 func (f *builderFakeLLM) start(t *testing.T) *httptest.Server {
@@ -64,8 +70,16 @@ func (f *builderFakeLLM) start(t *testing.T) *httptest.Server {
 		switch r.URL.Path {
 		case "/chat/completions":
 			f.chatCalls++
+			f.chatBodies = append(f.chatBodies, body)
 			var answer string
 			switch {
+			case bytes.Contains(body, []byte(`"failed_stage_action"`)):
+				f.resumeCalls++
+				if f.failFailedStageCls {
+					http.Error(w, "classifier offline", http.StatusInternalServerError)
+					return
+				}
+				answer = f.failedStageAction
 			case bytes.Contains(body, []byte(`"intent_action"`)):
 				f.resumeCalls++
 				answer = f.intentAction
@@ -73,8 +87,13 @@ func (f *builderFakeLLM) start(t *testing.T) *httptest.Server {
 				f.resumeCalls++
 				answer = f.planAction
 			case bytes.Contains(body, []byte(`"tech"`)) && !bytes.Contains(body, []byte(`"protocol"`)):
+				idx := f.techCalls
 				f.techCalls++
-				answer = f.techReply
+				if idx < len(f.techReplies) {
+					answer = f.techReplies[idx]
+				} else {
+					answer = f.techReply
+				}
 			case bytes.Contains(body, []byte(`"protocol"`)):
 				f.filterCalls++
 				answer = f.filtersReply
@@ -96,13 +115,24 @@ func (f *builderFakeLLM) start(t *testing.T) *httptest.Server {
 				resp = f.stageResponses[len(f.stageResponses)-1]
 			}
 			total := resp.inputTokens + resp.outputTokens
-			io.WriteString(w, `{"id":"resp_`+strconv.Itoa(idx+1)+`","object":"response","created_at":0,"status":"completed","model":"test-model",`+
-				`"output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":`+
-				strconv.Quote(resp.text)+`,"annotations":[]}]}],`+
-				`"usage":{"input_tokens":`+strconv.FormatInt(resp.inputTokens, 10)+`,"input_tokens_details":{"cached_tokens":0},`+
-				`"output_tokens":`+strconv.FormatInt(resp.outputTokens, 10)+`,"output_tokens_details":{"reasoning_tokens":0},`+
-				`"total_tokens":`+strconv.FormatInt(total, 10)+`},`+
-				`"parallel_tool_calls":false,"tool_choice":"auto","tools":[]}`)
+			respJSON := `{"id":"resp_` + strconv.Itoa(idx+1) + `","object":"response","created_at":0,"status":"completed","model":"test-model",` +
+				`"output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":` +
+				strconv.Quote(resp.text) + `,"annotations":[]}]}],` +
+				`"usage":{"input_tokens":` + strconv.FormatInt(resp.inputTokens, 10) + `,"input_tokens_details":{"cached_tokens":0},` +
+				`"output_tokens":` + strconv.FormatInt(resp.outputTokens, 10) + `,"output_tokens_details":{"reasoning_tokens":0},` +
+				`"total_tokens":` + strconv.FormatInt(total, 10) + `},` +
+				`"parallel_tool_calls":false,"tool_choice":"auto","tools":[]}`
+			var reqMeta struct {
+				Stream bool `json:"stream"`
+			}
+			_ = json.Unmarshal(body, &reqMeta)
+			if reqMeta.Stream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				io.WriteString(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":"+strconv.Quote(resp.text)+"}\n\n")
+				io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":"+respJSON+"}\n\n")
+			} else {
+				io.WriteString(w, respJSON)
+			}
 
 		default:
 			http.NotFound(w, r)
@@ -145,8 +175,8 @@ const (
 {
   "objective": "Configure eBGP session on r1",
   "devices": [
-    {"label": "r1", "role": "edge", "platform": "FRR", "daemons": ["zebra", "bgpd"]},
-    {"label": "isp1", "role": "upstream", "platform": "peer", "daemons": []}
+    {"label": "r1", "role": "edge", "platform": "FRR", "managed": true, "daemons": ["zebra", "bgpd"]},
+    {"label": "isp1", "role": "upstream", "platform": "peer", "managed": false, "daemons": []}
   ],
   "sessions": [
     {"from": "r1", "to": "isp1", "type": "eBGP"}
@@ -164,8 +194,8 @@ const (
 {
   "objective": "Configure eBGP session on r1 with isp1",
   "devices": [
-    {"label": "r1", "role": "edge", "platform": "FRR", "daemons": ["zebra", "bgpd"]},
-    {"label": "isp1", "role": "upstream", "platform": "peer", "daemons": []}
+    {"label": "r1", "role": "edge", "platform": "FRR", "managed": true, "daemons": ["zebra", "bgpd"]},
+    {"label": "isp1", "role": "upstream", "platform": "peer", "managed": false, "daemons": []}
   ],
   "sessions": [
     {"from": "r1", "to": "isp1", "type": "eBGP"}
@@ -178,8 +208,8 @@ const (
 
 	cannedPlanValid = `<artifact path="plan.md">
 ## Files touched
-- frr.conf
-- daemons
+- ` + "`frr.conf`" + ` — configuração BGP do roteador r1.
+- ` + "`daemons`" + ` — habilita zebra e bgpd no roteador r1.
 
 ## Daemons
 - zebra
@@ -209,7 +239,8 @@ why: Closest canonical shape for a single eBGP peer with explicit policy.
 
 	cannedPlanRevised = `<artifact path="plan.md">
 ## Files touched
-- frr.conf
+- ` + "`frr.conf`" + ` — configuração BGP revisada do roteador r1.
+- ` + "`daemons`" + ` — habilita zebra e bgpd no roteador r1.
 
 ## Daemons
 - zebra
@@ -254,6 +285,10 @@ router bgp 65001
 exit
 !
 end
+</artifact>
+<artifact path="daemons">
+zebra=yes
+bgpd=yes
 </artifact>`
 
 	cannedRenderValid = `<artifact path="frr.conf">
@@ -299,6 +334,23 @@ bgpd=yes
 
 ASSUMPTIONS:
 - FRR version unknown; conservative syntax applied.
+
+RISKS:
+- Sem riscos adicionais quando validado via Carga em daemon.
+</artifact>
+<artifact path="README.md">
+# Guia de Uso — r1
+
+## Arquivos
+- ` + "`frr.conf`" + ` -> ` + "`/etc/frr/frr.conf`" + `
+- ` + "`daemons`" + ` -> ` + "`/etc/frr/daemons`" + `
+
+## Aplicação
+` + "```bash" + `
+frr-reload.py --test /etc/frr/frr.conf
+frr-reload.py --reload /etc/frr/frr.conf
+vtysh -c "show bgp summary"
+` + "```" + `
 </artifact>`
 )
 
@@ -894,5 +946,530 @@ func TestSumUsagePreservesJSONValid(t *testing.T) {
 	}
 	if !got.JSON.InputTokens.Valid() || !got.JSON.OutputTokens.Valid() || !got.JSON.TotalTokens.Valid() {
 		t.Error("sumUsage lost JSON.*.Valid flags")
+	}
+}
+
+// TestBuilderReceivesConversationHistoryAndResolvesTechFromTranscript prova que
+// o Builder carrega o histórico da conversa no Stage 01-intent (filtrando
+// <recovered_context> antigos e mensagens de erro) e usa esse histórico para
+// resolver {{TECH}} quando o pedido atual omite o nome do protocolo.
+func TestBuilderReceivesConversationHistoryAndResolvesTechFromTranscript(t *testing.T) {
+	restoreDir := config.SetDir(t.TempDir())
+	defer restoreDir()
+	stubOfflineBuilderScripts(t, nil)
+
+	fake := &builderFakeLLM{
+		subagentReply: `{"subagent":"builder"}`,
+		filtersReply:  `{"protocol":"","daemon":"","chunk_type":""}`,
+		// 1ª chamada de tech (só input curto) devolve vazio; 2ª (com histórico) resolve "bgp".
+		techReplies: []string{`{"tech":""}`, `{"tech":"bgp"}`},
+		stageResponses: []cannedStageResp{
+			{text: cannedIntentComplete, inputTokens: 320, outputTokens: 90},
+			{text: cannedPlanValid, inputTokens: 540, outputTokens: 160},
+		},
+	}
+	base := newBuilderTestAgent(t, fake, t.TempDir())
+
+	transcript := []history.Message{
+		{
+			Role:    history.RoleUser,
+			Content: "Quero configurar BGP no roteador r1 (AS 65001, router-id 10.0.0.1) com peer 10.0.0.2 AS 65002 anunciando 192.168.10.0/24.\n\n<recovered_context>\n{\"junk\":\"should-be-stripped\"}\n</recovered_context>",
+			Status:  history.StatusDone,
+		},
+		{
+			Role:    history.RoleAgent,
+			Content: "Entendido, podemos gerar o frr.conf com esses parâmetros.",
+			Status:  history.StatusDone,
+		},
+		{
+			Role:    history.RoleAgent,
+			Content: "ERRO_NAO_DEVE_APARECER",
+			Status:  history.StatusError,
+		},
+	}
+
+	out, _, err := Run(context.Background(), base, transcript, "Agora gere o frr.conf para o r1.", State{}, WithConversationID("conv-hist"))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if out.Subagent != "builder" {
+		t.Fatalf("Subagent = %q, want builder", out.Subagent)
+	}
+	if out.Filters.Protocol != "bgp" {
+		t.Fatalf("Filters.Protocol = %q, want bgp", out.Filters.Protocol)
+	}
+	if fake.techCalls != 2 {
+		t.Fatalf("techCalls = %d, want 2 (input isolado + fallback com histórico)", fake.techCalls)
+	}
+	if len(fake.stageBodies) < 1 {
+		t.Fatalf("stageBodies vazio")
+	}
+
+	intentPayload := string(fake.stageBodies[0])
+	for _, want := range []string{"AS 65001", "10.0.0.1", "192.168.10.0/24", "Agora gere o frr.conf para o r1."} {
+		if !strings.Contains(intentPayload, want) {
+			t.Errorf("payload de 01-intent não recebeu %q do histórico:\n%s", want, intentPayload)
+		}
+	}
+	for _, forbidden := range []string{"should-be-stripped", "ERRO_NAO_DEVE_APARECER"} {
+		if strings.Contains(intentPayload, forbidden) {
+			t.Errorf("payload de 01-intent vazou conteúdo filtrado %q", forbidden)
+		}
+	}
+}
+
+// TestBuilderResumeClassifierReceivesPendingQuestionsContext prova que a
+// classificação de retomada em 01-intent recebe as perguntas pendentes para
+// contextualizar respostas curtas como "não" ou "padrão".
+func TestBuilderResumeClassifierReceivesPendingQuestionsContext(t *testing.T) {
+	restoreDir := config.SetDir(t.TempDir())
+	defer restoreDir()
+	stubOfflineBuilderScripts(t, nil)
+
+	fake := &builderFakeLLM{
+		subagentReply: `{"subagent":"builder"}`,
+		filtersReply:  `{"protocol":"bgp","daemon":"","chunk_type":""}`,
+		intentAction:  `{"intent_action":"answer"}`,
+		stageResponses: []cannedStageResp{
+			{text: cannedIntentIncomplete, inputTokens: 250, outputTokens: 70},
+			{text: cannedIntentComplete, inputTokens: 310, outputTokens: 90},
+			{text: cannedPlanValid, inputTokens: 520, outputTokens: 150},
+		},
+	}
+	base := newBuilderTestAgent(t, fake, t.TempDir())
+
+	_, st, err := Run(context.Background(), base, nil, "Crie BGP no r1", State{}, WithConversationID("conv-cls"))
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	if _, _, err := Run(context.Background(), base, nil, "10.0.0.1, padrão", st, WithConversationID("conv-cls")); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+
+	var intentClsBody string
+	for _, b := range fake.chatBodies {
+		if bytes.Contains(b, []byte(`"intent_action"`)) {
+			intentClsBody = string(b)
+			break
+		}
+	}
+	if intentClsBody == "" {
+		t.Fatalf("classificador intent_action não foi chamado")
+	}
+	if !strings.Contains(intentClsBody, "Pending questions from the FRR Builder") || !strings.Contains(intentClsBody, "router-id") {
+		t.Errorf("classificador intent_action não recebeu contexto de questions.md:\n%s", intentClsBody)
+	}
+}
+
+// TestBuilderMultiDeviceWorkspaceDeliveryAndSafeReadmeFence prova a entrega
+// multi-dispositivo (<device>/frr.conf + <device>/daemons + README.md) no
+// Workspace e garante que README.md com blocos ``` internos seja exibido no
+// chat com cercas Markdown mais longas (````markdown) sem quebrar o bloco.
+func TestBuilderMultiDeviceWorkspaceDeliveryAndSafeReadmeFence(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
+	var daemonValidated int
+	stubOfflineBuilderScripts(t, func(_ context.Context, _ string, _ validate.Options) (*validate.Report, error) {
+		daemonValidated++
+		return &validate.Report{Mode: validate.ModeDaemon}, nil
+	})
+
+	multiIntent := `<artifact path="brief.json">
+{
+  "objective": "Configure two FRR routers rr and c1 with iBGP",
+  "devices": [
+    {"label": "rr", "role": "route-reflector", "platform": "FRR", "managed": true, "daemons": ["zebra", "bgpd"]},
+    {"label": "c1", "role": "client", "platform": "FRR", "managed": true, "daemons": ["zebra", "bgpd"]}
+  ],
+  "sessions": [
+    {"from": "rr", "to": "c1", "type": "iBGP"}
+  ],
+  "known_facts": ["AS 65001", "rr 10.0.0.1", "c1 10.0.0.2"],
+  "assumptions": []
+}
+</artifact>
+<artifact path="questions.md"></artifact>`
+
+	multiPlan := `<artifact path="plan.md">
+# Plano iBGP Multi-Device
+
+## Files touched
+- ` + "`rr/frr.conf`" + ` — configuração iBGP do route reflector rr.
+- ` + "`rr/daemons`" + ` — habilita zebra e bgpd no rr.
+- ` + "`c1/frr.conf`" + ` — configuração iBGP do cliente c1.
+
+## Daemons
+- rr: zebra, bgpd
+- c1: zebra, bgpd
+
+## Blocks
+### rr/frr.conf
+- BGP AS 65001 router-id 10.0.0.1 reflecting c1 10.0.0.2.
+
+### c1/frr.conf
+- BGP AS 65001 router-id 10.0.0.2 peering with rr 10.0.0.1.
+
+## Security posture
+- No security regressions introduced.
+
+## Performance posture
+- Default timers.
+
+## Rollback
+- Restore backups on rr and c1 and run frr-reload.py --reload.
+
+## Version notes
+- Conservative FRR syntax.
+</artifact>
+<artifact path="example.md">
+ibgp-route-reflector.md
+why: Multi-device iBGP route reflector topology.
+</artifact>`
+
+	multiRenderRR := `<artifact path="frr.conf">
+frr defaults traditional
+hostname rr
+service integrated-vtysh-config
+!
+router bgp 65001
+ bgp router-id 10.0.0.1
+ neighbor 10.0.0.2 remote-as 65001
+ !
+ address-family ipv4 unicast
+  neighbor 10.0.0.2 activate
+  neighbor 10.0.0.2 route-reflector-client
+ exit-address-family
+exit
+!
+end
+</artifact>
+<artifact path="daemons">
+zebra=yes
+bgpd=yes
+</artifact>`
+
+	multiRenderC1 := `<artifact path="frr.conf">
+frr defaults traditional
+hostname c1
+service integrated-vtysh-config
+!
+router bgp 65001
+ bgp router-id 10.0.0.2
+ neighbor 10.0.0.1 remote-as 65001
+ !
+ address-family ipv4 unicast
+  neighbor 10.0.0.1 activate
+ exit-address-family
+exit
+!
+end
+</artifact>`
+
+	multiReview := "<artifact path=\"review.md\">\n## Checklist\n- PASS\n\n## Comandos\nfrr-reload.py --test /etc/frr/frr.conf\nfrr-reload.py --reload /etc/frr/frr.conf\n\nASSUMPTIONS:\n- FRR version unknown.\n\nRISKS:\n- None.\n</artifact>\n<artifact path=\"README.md\">\n# Guia Multi-Device (rr + c1)\n\n## Arquivos\n- `rr/frr.conf`\n- `rr/daemons`\n- `c1/frr.conf`\n\n```bash\nfrr-reload.py --test /etc/frr/frr.conf\nfrr-reload.py --reload /etc/frr/frr.conf\n```\n</artifact>"
+
+	workspace := t.TempDir()
+	fake := &builderFakeLLM{
+		subagentReply: `{"subagent":"builder"}`,
+		filtersReply:  `{"protocol":"bgp","daemon":"bgpd","chunk_type":"command_reference"}`,
+		stageResponses: []cannedStageResp{
+			{text: multiIntent, inputTokens: 600, outputTokens: 100},
+			{text: multiPlan, inputTokens: 900, outputTokens: 150},
+			{text: multiRenderRR, inputTokens: 1400, outputTokens: 150},
+			{text: multiRenderC1, inputTokens: 1400, outputTokens: 120},
+			{text: multiReview, inputTokens: 1100, outputTokens: 160},
+		},
+	}
+	base := newBuilderTestAgent(t, fake, workspace)
+	convOpt := WithConversationID("conv-multi-device")
+
+	var statusLabels []string
+	statusOpt := WithStatusFunc(func(s string) { statusLabels = append(statusLabels, s) })
+
+	out1, st1, err := Run(context.Background(), base, nil, "Configure iBGP RR rr e cliente c1 AS 65001", State{}, convOpt, statusOpt)
+	if err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+	if strings.Contains(out1.Text, "SECURITY WARNING") {
+		t.Errorf("não esperava SECURITY WARNING para plano sem regressão:\n%s", out1.Text)
+	}
+
+	out2, _, err := Run(context.Background(), base, nil, "aprovar", st1, convOpt, statusOpt)
+	if err != nil {
+		t.Fatalf("turn 2 approve: %v", err)
+	}
+	if daemonValidated != 2 {
+		t.Errorf("daemonValidated = %d, want 2 (rr/frr.conf + c1/frr.conf)", daemonValidated)
+	}
+	if len(out2.Warnings) != 0 {
+		t.Errorf("entrega bem-sucedida não deveria emitir Avisos: %v", out2.Warnings)
+	}
+
+	// Ordem preservada conforme ## Files touched (rr antes de c1, mesmo que alfabeticamente c1 < rr).
+	idxRR := strings.Index(out2.Text, "**`rr/frr.conf`**")
+	idxC1 := strings.Index(out2.Text, "**`c1/frr.conf`**")
+	idxReadme := strings.Index(out2.Text, "**`README.md`**")
+	if idxRR < 0 || idxC1 < 0 || idxReadme < 0 || !(idxRR < idxC1 && idxC1 < idxReadme) {
+		t.Errorf("ordem dos blocos não seguiu RenderedOrder (rr -> c1 -> README.md): rr=%d c1=%d readme=%d", idxRR, idxC1, idxReadme)
+	}
+
+	// Status multi-device por dispositivo.
+	for _, want := range []string{
+		"Builder: gerando configuração FRR (04-render — rr, 1/2)",
+		"Builder: gerando configuração FRR (04-render — c1, 2/2)",
+	} {
+		if !slices.Contains(statusLabels, want) {
+			t.Errorf("statusLabels faltou %q (got %v)", want, statusLabels)
+		}
+	}
+
+	for _, rel := range []string{"rr/frr.conf", "rr/daemons", "c1/frr.conf", "README.md"} {
+		data, rErr := os.ReadFile(filepath.Join(workspace, filepath.FromSlash(rel)))
+		if rErr != nil {
+			t.Fatalf("Workspace missing %s: %v", rel, rErr)
+		}
+		if strings.TrimSpace(string(data)) == "" {
+			t.Errorf("Workspace %s is empty", rel)
+		}
+	}
+
+	// README.md possui blocos ``` internos, logo a cerca externa deve usar ````markdown.
+	if !strings.Contains(out2.Text, "````markdown\n# Guia Multi-Device") {
+		t.Errorf("esperava cerca segura ````markdown ao redor de README.md:\n%s", out2.Text)
+	}
+}
+
+func TestBuilderFailedStageAndOrphanRunningInterception(t *testing.T) {
+	setupFailedRun := func(t *testing.T, status agents.RunStatus, convID string) *agents.RunStore {
+		t.Helper()
+		runStore, err := agents.OpenRunStore("builder")
+		if err != nil {
+			t.Fatalf("OpenRunStore: %v", err)
+		}
+		st := agents.RunState{
+			ConversationID:  convID,
+			Tech:            "bgp",
+			Status:          status,
+			CurrentStage:    agents.StageRender,
+			OriginalRequest: "Configure eBGP r1",
+			LastError:       "simulated render error",
+			FailedKind:      agents.StageFailureFormat,
+		}
+		if err := runStore.Reset(&st); err != nil {
+			t.Fatalf("Reset: %v", err)
+		}
+		// Persiste artefatos válidos até 03-plan para permitir retry direto em 04-render.
+		brief := `{"objective":"Configure eBGP on r1","devices":[{"label":"r1","role":"edge","platform":"FRR","managed":true,"daemons":["zebra","bgpd"]},{"label":"isp1","role":"upstream","platform":"peer","managed":false,"daemons":[]}],"sessions":[{"from":"r1","to":"isp1","type":"eBGP"}],"known_facts":["AS 65001"],"assumptions":[]}`
+		if _, err := runStore.WriteArtifact(agents.StageIntent, "brief.json", []byte(brief)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runStore.WriteArtifact(agents.StageEvidence, "evidence.json", []byte(`{"degraded":false,"chunks":[]}`)); err != nil {
+			t.Fatal(err)
+		}
+		plan := "## Files touched\n- `frr.conf` — r1 config\n- `daemons` — r1 daemons\n\n## Daemons\nzebra, bgpd\n\n## Blocks\n- BGP r1\n\n## Security posture\nOK\n\n## Performance posture\nOK\n\n## Rollback\nOK\n\n## Version notes\nOK\n"
+		if _, err := runStore.WriteArtifact(agents.StagePlan, "plan.md", []byte(plan)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runStore.WriteArtifact(agents.StagePlan, "example.md", []byte("ebgp-peer.md\nwhy: test\n")); err != nil {
+			t.Fatal(err)
+		}
+		return runStore
+	}
+
+	t.Run("tente novamente retoma failed_stage sem chamar classificador geral", func(t *testing.T) {
+		t.Cleanup(config.SetDir(t.TempDir()))
+		stubOfflineBuilderScripts(t, nil)
+		ws := t.TempDir()
+		setupFailedRun(t, agents.RunStatusFailedStage, "conv-retry")
+
+		fake := &builderFakeLLM{
+			stageResponses: []cannedStageResp{
+				{text: cannedRenderValid, inputTokens: 1000, outputTokens: 100},
+				{text: cannedReviewValid, inputTokens: 900, outputTokens: 100},
+			},
+		}
+		base := newBuilderTestAgent(t, fake, ws)
+		out, _, err := Run(context.Background(), base, nil, "tente novamente", State{}, WithConversationID("conv-retry"))
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if out.Subagent != "builder" || !strings.Contains(out.Text, "Created new file:") {
+			t.Errorf("esperava conclusão do Builder após 'tente novamente', got subagent=%q text=%q", out.Subagent, out.Text)
+		}
+		if fake.routingCalls != 0 || fake.resumeCalls != 0 {
+			t.Errorf("fast-path 'tente novamente' não deveria chamar classificador (routing=%d resume=%d)", fake.routingCalls, fake.resumeCalls)
+		}
+	})
+
+	t.Run("aprovar com plan.md em disco retoma running órfão", func(t *testing.T) {
+		t.Cleanup(config.SetDir(t.TempDir()))
+		stubOfflineBuilderScripts(t, nil)
+		ws := t.TempDir()
+		setupFailedRun(t, agents.RunStatusRunning, "conv-orphan")
+
+		fake := &builderFakeLLM{
+			stageResponses: []cannedStageResp{
+				{text: cannedRenderValid, inputTokens: 1000, outputTokens: 100},
+				{text: cannedReviewValid, inputTokens: 900, outputTokens: 100},
+			},
+		}
+		base := newBuilderTestAgent(t, fake, ws)
+		out, _, err := Run(context.Background(), base, nil, "aprovar", State{}, WithConversationID("conv-orphan"))
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if out.Subagent != "builder" || !strings.Contains(out.Text, "Created new file:") {
+			t.Errorf("esperava retomada de running órfão via 'aprovar', got %q", out.Text)
+		}
+	})
+
+	t.Run("cancelar encerra failed_stage", func(t *testing.T) {
+		t.Cleanup(config.SetDir(t.TempDir()))
+		stubOfflineBuilderScripts(t, nil)
+		runStore := setupFailedRun(t, agents.RunStatusFailedStage, "conv-cancel")
+		fake := &builderFakeLLM{}
+		base := newBuilderTestAgent(t, fake, t.TempDir())
+
+		out, _, err := Run(context.Background(), base, nil, "cancelar", State{}, WithConversationID("conv-cancel"))
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if out.Subagent != "builder" || !strings.Contains(strings.ToLower(out.Text), "cancelada") {
+			t.Errorf("esperava confirmação de cancelamento, got %q", out.Text)
+		}
+		st, _ := runStore.LoadState()
+		if st.Status != agents.RunStatusCancelled {
+			t.Errorf("status = %q, want cancelled", st.Status)
+		}
+	})
+
+	t.Run("aside em failed_stage despacha ao Teacher preservando failed_stage", func(t *testing.T) {
+		t.Cleanup(config.SetDir(t.TempDir()))
+		stubOfflineBuilderScripts(t, nil)
+		runStore := setupFailedRun(t, agents.RunStatusFailedStage, "conv-aside")
+
+		fake := &builderFakeLLM{
+			failedStageAction: `{"failed_stage_action":"aside"}`,
+			filtersReply:      `{"protocol":"bgp","daemon":"","chunk_type":"concept"}`,
+			stageResponses:    []cannedStageResp{{text: "Resposta do Teacher.", inputTokens: 200, outputTokens: 50}},
+		}
+		base := newBuilderTestAgent(t, fake, t.TempDir())
+		stubRetrieval(t, []rag.Result{{Query: "bgp"}}, nil)
+
+		out, _, err := Run(context.Background(), base, nil, "O que é local-preference?", State{}, WithConversationID("conv-aside"))
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if out.Subagent != rag.DefaultSubagent {
+			t.Errorf("aside subagent = %q, want %q", out.Subagent, rag.DefaultSubagent)
+		}
+		st, _ := runStore.LoadState()
+		if st.Status != agents.RunStatusFailedStage {
+			t.Errorf("aside não deve alterar failed_stage, got %q", st.Status)
+		}
+	})
+
+	t.Run("falha do classificador em failed_stage recai em retry com Aviso sem vazar ao Teacher", func(t *testing.T) {
+		t.Cleanup(config.SetDir(t.TempDir()))
+		stubOfflineBuilderScripts(t, nil)
+		ws := t.TempDir()
+		setupFailedRun(t, agents.RunStatusFailedStage, "conv-cls-fail")
+
+		fake := &builderFakeLLM{
+			failFailedStageCls: true,
+			stageResponses: []cannedStageResp{
+				{text: cannedRenderValid, inputTokens: 1000, outputTokens: 100},
+				{text: cannedReviewValid, inputTokens: 900, outputTokens: 100},
+			},
+		}
+		base := newBuilderTestAgent(t, fake, ws)
+
+		out, _, err := Run(context.Background(), base, nil, "manda ver de novo", State{}, WithConversationID("conv-cls-fail"))
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if out.Subagent != "builder" {
+			t.Errorf("fallback não deve vazar ao Teacher, got subagent=%q", out.Subagent)
+		}
+		if len(out.Warnings) == 0 || !strings.Contains(out.Warnings[0], "classificação de retomada") {
+			t.Errorf("esperava Aviso de fallback do classificador, got %v", out.Warnings)
+		}
+		if !strings.Contains(out.Text, "Created new file:") {
+			t.Errorf("fallback para retry deveria concluir a entrega: %q", out.Text)
+		}
+	})
+}
+
+func TestBuilderOppositeTopologyLeftoversNoteWithoutWarnings(t *testing.T) {
+	t.Run("multi-device detecta frr.conf na raiz como nota informativa sem Aviso", func(t *testing.T) {
+		ws := t.TempDir()
+		if err := os.WriteFile(filepath.Join(ws, "frr.conf"), []byte("old single"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "daemons"), []byte("bgpd=yes"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		order := []string{"rr1/frr.conf", "leaf1/frr.conf", "README.md"}
+		leftovers := detectOppositeTopologyLeftovers(ws, order)
+		if !slices.Equal(leftovers, []string{"frr.conf", "daemons"}) {
+			t.Fatalf("leftovers = %v, want [frr.conf daemons]", leftovers)
+		}
+		reply := composeFinalBuilderReply([]string{"Created new file: rr1/frr.conf"}, leftovers, false,
+			map[string]string{"rr1/frr.conf": "hostname RR1", "README.md": "# Guia"},
+			[]string{"rr1/frr.conf", "README.md"}, "review ok")
+		if !strings.Contains(reply, "não foram removidos automaticamente") || !strings.Contains(reply, "`frr.conf`") || !strings.Contains(reply, "`daemons`") {
+			t.Errorf("nota informativa de sobra ausente:\n%s", reply)
+		}
+	})
+
+	t.Run("single-device detecta subpastas não ocultas com frr.conf e ignora ocultas", func(t *testing.T) {
+		ws := t.TempDir()
+		for _, dir := range []string{"rr1", "leaf1", ".hidden"} {
+			if err := os.MkdirAll(filepath.Join(ws, dir), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(ws, dir, "frr.conf"), []byte("old"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		leftovers := detectOppositeTopologyLeftovers(ws, []string{"frr.conf", "README.md"})
+		if !slices.Equal(leftovers, []string{"leaf1/frr.conf", "rr1/frr.conf"}) {
+			t.Fatalf("leftovers = %v, want [leaf1/frr.conf rr1/frr.conf]", leftovers)
+		}
+	})
+}
+
+func TestBuilderConsolidatedNoWorkspaceAvisoAndExplicitHeader(t *testing.T) {
+	t.Cleanup(config.SetDir(t.TempDir()))
+	stubOfflineBuilderScripts(t, nil)
+
+	fake := &builderFakeLLM{
+		subagentReply: `{"subagent":"builder"}`,
+		filtersReply:  `{"protocol":"bgp","daemon":"bgpd","chunk_type":"command_reference"}`,
+		stageResponses: []cannedStageResp{
+			{text: cannedIntentComplete, inputTokens: 500, outputTokens: 60},
+			{text: cannedPlanValid, inputTokens: 1200, outputTokens: 150},
+			{text: cannedRenderValid, inputTokens: 2000, outputTokens: 200},
+			{text: cannedReviewValid, inputTokens: 1100, outputTokens: 120},
+		},
+	}
+	base := newBuilderTestAgent(t, fake, "")
+	convOpt := WithConversationID("conv-consolidated-warn")
+
+	_, st, err := Run(context.Background(), base, nil, "Crie BGP r1", State{}, convOpt)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	out, _, err := Run(context.Background(), base, nil, "aprovar", st, convOpt)
+	if err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	if len(out.Warnings) != 1 {
+		t.Fatalf("esperava exatamente 1 Aviso consolidado sem Workspace, obteve %d: %v", len(out.Warnings), out.Warnings)
+	}
+	if !strings.Contains(out.Warnings[0], "não gravou os arquivos no Workspace: nenhuma pasta escolhida") {
+		t.Errorf("Aviso = %q, want consolidated root refusal", out.Warnings[0])
+	}
+	if !strings.Contains(out.Text, "Nenhum arquivo foi gravado no Workspace (os artefatos concluídos permanecem salvos na Run tree).") {
+		t.Errorf("cabeçalho explícito sem Workspace ausente:\n%s", out.Text)
 	}
 }
