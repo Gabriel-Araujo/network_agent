@@ -676,7 +676,7 @@ func TestBuilderValidationRetryAndExhaustion(t *testing.T) {
 }
 
 // TestBuilderTechPolicyFallbackUnroutableAndTieBreaker prova:
-// 1. Tecnologia FRR sem Tech pack (babel) -> fallback Builder single-turn + Aviso;
+// 1. Tecnologia FRR sem Tech pack (bmp) -> fallback Builder single-turn + Aviso;
 // 2. Tecnologia não identificável -> UNROUTABLE sem chamar retrieval();
 // 3. Desempate via Classificador quando Protocol vem vazio.
 func TestBuilderTechPolicyFallbackUnroutableAndTieBreaker(t *testing.T) {
@@ -684,32 +684,32 @@ func TestBuilderTechPolicyFallbackUnroutableAndTieBreaker(t *testing.T) {
 		t.Cleanup(config.SetDir(t.TempDir()))
 		fake := &builderFakeLLM{
 			subagentReply: `{"subagent":"builder"}`,
-			filtersReply:  `{"protocol":"babel","daemon":"babeld","chunk_type":"command_reference"}`,
+			filtersReply:  `{"protocol":"bmp","daemon":"bgpd","chunk_type":"command_reference"}`,
 			stageResponses: []cannedStageResp{
-				{text: "single-turn babel reply", inputTokens: 300, outputTokens: 50},
+				{text: "single-turn bmp reply", inputTokens: 300, outputTokens: 50},
 			},
 		}
 		base := newBuilderTestAgent(t, fake, t.TempDir())
-		retCalls := stubRetrieval(t, []rag.Result{{Query: "babel"}}, nil)
+		retCalls := stubRetrieval(t, []rag.Result{{Query: "bmp"}}, nil)
 
-		out, _, err := Run(context.Background(), base, nil, "Crie config Babel para roteamento mesh", State{}, WithConversationID("conv-babel"))
+		out, _, err := Run(context.Background(), base, nil, "Crie config BMP para exportar dados BGP", State{}, WithConversationID("conv-bmp"))
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
 		if out.Subagent != "builder" {
 			t.Errorf("Subagent = %q, want builder", out.Subagent)
 		}
-		if out.Text != "single-turn babel reply" {
+		if out.Text != "single-turn bmp reply" {
 			t.Errorf("Text = %q, want single-turn reply", out.Text)
 		}
 		if *retCalls != 1 {
 			t.Errorf("single-turn fallback retrieval calls = %d, want 1", *retCalls)
 		}
 		hasPackWarn := slices.ContainsFunc(out.Warnings, func(w string) bool {
-			return strings.Contains(w, "babel") && strings.Contains(w, "Tech pack")
+			return strings.Contains(w, "bmp") && strings.Contains(w, "Tech pack")
 		})
 		if !hasPackWarn {
-			t.Errorf("Warnings = %v, want Tech pack fallback Aviso for babel", out.Warnings)
+			t.Errorf("Warnings = %v, want Tech pack fallback Aviso for bmp", out.Warnings)
 		}
 	})
 

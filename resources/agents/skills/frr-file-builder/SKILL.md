@@ -40,6 +40,7 @@ used here.
 | `evpn` | BGP EVPN over VXLAN on iBGP sessions: EVPN in the underlay instance, L2VNIs and L3VNIs, route targets of MAC-VRFs and IP-VRFs, Type-5 export, BUM flooding, SVI addresses as Type-2 routes, route reflectors of EVPN routes, EVPN multihoming |
 | `ldp` | MPLS label distribution by LDP: discovery interfaces and transport addresses, IPv4 and IPv6 on a dual-stack LSR, authenticated neighbors, session holdtime and hello timers, ordered control, GTSM |
 | `nhrp` | NHRP for DMVPN over a GRE tunnel: hubs and spokes, registration with one or more hubs, spoke-to-spoke shortcut tunnels and the Traffic Indications of the hub, IPsec protection by strongSwan, a spoke with a dynamic NBMA address, the NHRP holdtime |
+| `babel` | Babel double-stack IGP (RFC 6126) for wired and wireless mesh networks: Babel interfaces, wired and wireless modes, split-horizon, radio frequency diversity and channels, hello and update intervals, RTT-based cost, smoothing half-life, IPv4 and IPv6 redistribution |
 
 ## Procedure
 

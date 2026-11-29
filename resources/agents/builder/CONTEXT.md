@@ -49,6 +49,7 @@ whole run. A request for a different technology is a new run.
 | `evpn` | EVPN: VXLAN over iBGP, L2VNIs and L3VNIs, route targets, Type-5 export, BUM flooding, SVI addresses, route reflectors of EVPN routes, multihoming |
 | `ldp` | LDP: MPLS label distribution, discovery interfaces, transport addresses, dual-stack, authenticated neighbors, timers, ordered control, GTSM |
 | `nhrp` | NHRP: DMVPN over GRE, hubs and spokes, registration, shortcut tunnels and Traffic Indications, IPsec by strongSwan, dynamic NBMA addresses, holdtime |
+| `babel` | Babel: double-stack wired and wireless mesh IGP, wired/wireless modes, split-horizon, radio diversity and channels, hello/update intervals, RTT-based cost, smoothing half-life, IPv4/IPv6 redistribution |
 
 If nothing fits, return `UNROUTABLE` with one sentence saying what was missing.
 Do not guess.

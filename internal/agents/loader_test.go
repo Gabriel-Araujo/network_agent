@@ -24,7 +24,7 @@ func TestLoadRealBuilderFromMirror(t *testing.T) {
 		t.Errorf("Agent.Name = %q, want builder", ag.Name)
 	}
 
-	wantSlugs := []string{"bgp", "ospf", "ospf6", "isis", "bfd", "evpn", "ldp", "nhrp"}
+	wantSlugs := []string{"bgp", "ospf", "ospf6", "isis", "bfd", "evpn", "ldp", "nhrp", "babel"}
 	if got := ag.TechPackSlugs(); !slices.Equal(got, wantSlugs) {
 		t.Errorf("TechPackSlugs = %v, want %v", got, wantSlugs)
 	}
