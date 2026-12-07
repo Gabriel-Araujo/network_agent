@@ -1,15 +1,12 @@
 package agents
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-
-	"github.com/Gabriel-Araujo/network_agent/internal/frr/validate"
 )
 
 var (
@@ -478,6 +475,9 @@ func listRegularFilenames(dir string) ([]string, error) {
 }
 
 func formatInputLabel(src Source, loc string, scope Scope) string {
+	if src == SourceRetryOnly && scope.Kind == ScopeAllFiles {
+		return fmt.Sprintf("%s: %s (reference line numbers — do NOT copy line numbers into output)", src, loc)
+	}
 	switch scope.Kind {
 	case ScopeFullFile, ScopeAllFiles:
 		return fmt.Sprintf("%s: %s", src, loc)
@@ -495,249 +495,4 @@ func ensureTrailingSlash(p string) string {
 		return p
 	}
 	return p + "/"
-}
-
-// AssembleRenderDeviceContext monta o contexto do Stage `04-render` para um
-// único dispositivo alvo (Mecanismo A), preservando invariância byte-a-byte:
-//   - SystemPrompt (Layer 2 + Layer 3 + Output Format fixo): 100% idêntico
-//     entre todos os N dispositivos de uma mesma passada.
-//   - UserPrompt (Layer 4): `02-evidence/evidence.json` completo primeiro
-//     (prefixo invariante para KV/prefix cache), seguido do recorte
-//     determinístico de `03-plan/plan.md`, bloco `Retry only` filtrado para
-//     este dispositivo (quando em retry) e diretiva `## Target Device`.
-func AssembleRenderDeviceContext(
-	agent *Agent,
-	st Stage,
-	tech string,
-	run *RunStore,
-	target DeviceRenderTarget,
-	isMulti bool,
-	prevBare map[string]string,
-	devFindings []validate.Finding,
-	retryExtraNotes string,
-) (*StageContext, error) {
-	if run == nil {
-		return nil, fmt.Errorf("RunStore obrigatório para AssembleRenderDeviceContext")
-	}
-
-	out := &StageContext{Stage: st.Name}
-	sysParts := []string{st.Body}
-
-	opts := AssembleOptions{
-		Tech: tech,
-		Run:  run,
-	}
-	for _, in := range st.Inputs {
-		if in.Source.Layer() != 3 {
-			continue
-		}
-		res, err := resolveInput(agent, st, in, opts)
-		if err != nil {
-			return nil, fmt.Errorf("stage %s input (%s | %s | %s): %w", st.Name, in.Source, in.Location, in.Scope.Raw, err)
-		}
-		out.SystemInputs = append(out.SystemInputs, res)
-		if !res.Skipped {
-			sysParts = append(sysParts, formatResolvedSection(res))
-		}
-	}
-	sysParts = append(sysParts, FormatRenderDeviceOutputContract(retryExtraNotes))
-	out.SystemPrompt = strings.Join(sysParts, "\n\n---\n\n")
-
-	// Layer 4: 1) evidence.json + brief.json completos PRIMEIRO (invariantes entre todos os N dispositivos,
-	// preservando KV/prefix cache e garantindo que fatos globais como ASNs e IPs de peers não se percam
-	// quando SlicePlanForDevice recorta os demais N-1 blocos de plan.md).
-	evidenceJSON, err := run.ReadArtifactText(StageEvidence, "evidence.json")
-	if err != nil {
-		return nil, fmt.Errorf("stage %s: lendo %s/evidence.json: %w", st.Name, StageEvidence, err)
-	}
-	planMD, err := run.ReadArtifactText(StagePlan, "plan.md")
-	if err != nil {
-		return nil, fmt.Errorf("stage %s: lendo %s/plan.md: %w", st.Name, StagePlan, err)
-	}
-
-	var turnParts []string
-	turnParts = append(turnParts, "## Previous stage: ../02-evidence/evidence.json\n\n"+strings.TrimRight(evidenceJSON, "\n"))
-
-	if briefJSON, bErr := run.ReadArtifactText(StageIntent, "brief.json"); bErr == nil && strings.TrimSpace(briefJSON) != "" {
-		turnParts = append(turnParts, "## Previous stage: ../01-intent/brief.json\n\n"+strings.TrimRight(briefJSON, "\n"))
-	} else if bErr != nil && !os.IsNotExist(bErr) {
-		return nil, fmt.Errorf("stage %s: lendo %s/brief.json: %w", st.Name, StageIntent, bErr)
-	}
-
-	// 2) Recorte determinístico de plan.md para o dispositivo alvo.
-	slicedPlan := SlicePlanForDevice(planMD, target.Slug, isMulti)
-	turnParts = append(turnParts, "## Previous stage: ../03-plan/plan.md (Device slice)\n\n"+strings.TrimSpace(slicedPlan))
-
-	// 3) Retry only: apenas os artefatos e findings deste dispositivo alvo.
-	if len(prevBare) > 0 {
-		var prevB strings.Builder
-		prevB.WriteString("## Retry only: previous artifacts for this target device (reference line numbers — do NOT copy line numbers into output)\n")
-		names := make([]string, 0, len(prevBare))
-		for k := range prevBare {
-			names = append(names, k)
-		}
-		slices.Sort(names)
-		for _, name := range names {
-			body := strings.TrimRight(normalizeLF(prevBare[name]), "\n")
-			prevB.WriteString("\n### " + name + "\n")
-			if body != "" {
-				prevB.WriteString(formatWithLineNumbers(body))
-			}
-			prevB.WriteString("\n")
-		}
-		turnParts = append(turnParts, strings.TrimSpace(prevB.String()))
-	}
-	if len(devFindings) > 0 {
-		rawFindings, mErr := json.MarshalIndent(devFindings, "", "  ")
-		if mErr != nil {
-			return nil, fmt.Errorf("stage %s: serializando findings do dispositivo: %w", st.Name, mErr)
-		}
-		turnParts = append(turnParts, "## Retry only: ../05-validate/report.json (findings[] for this target device)\n\n"+string(rawFindings))
-	}
-
-	// 4) Diretiva ## Target Device no final do UserPrompt.
-	var dir strings.Builder
-	dir.WriteString("## Target Device\n\n")
-	if isMulti {
-		fmt.Fprintf(&dir, "- Target FRR router slug: `%s`\n", target.Slug)
-	} else {
-		dir.WriteString("- Target FRR router: single managed device (root layout)\n")
-	}
-	quoted := make([]string, len(target.Files))
-	for i, f := range target.Files {
-		quoted[i] = "`" + f + "`"
-	}
-	dir.WriteString("- Required bare artifacts to emit in this call (EXACT closed list — emit every listed file and NOTHING else): " + strings.Join(quoted, ", ") + "\n")
-	if !slices.Contains(target.Files, "daemons") {
-		dir.WriteString("- Do NOT emit `daemons` for this device.\n")
-	}
-	if !slices.Contains(target.Files, "vtysh.conf") {
-		dir.WriteString("- Do NOT emit `vtysh.conf` for this device.\n")
-	}
-	dir.WriteString("- Emit ONLY bare filenames in `<artifact path=\"...\">` tags (for example `<artifact path=\"frr.conf\">`). Do NOT emit other devices and do NOT emit `README.md`.")
-	turnParts = append(turnParts, dir.String())
-
-	out.UserPrompt = strings.Join(turnParts, "\n\n---\n\n")
-	return out, nil
-}
-
-// SlicePlanForDevice extrai a porção de `03-plan/plan.md` relevante para um
-// dispositivo alvo no Stage `04-render`:
-//   - Single-device (`!isMulti`): `plan.md` completo omitindo apenas `## Rollback`.
-//   - Multi-device (`isMulti`): seções compartilhadas (`## Daemons`,
-//     `## Security posture`, `## Performance posture`, `## Version notes`) +
-//     texto introdutório de `## Blocks` (antes do primeiro `###`) + apenas a
-//     subseção `### <slug>/frr.conf` do dispositivo alvo.
-func SlicePlanForDevice(planMD, slug string, isMulti bool) string {
-	if !isMulti {
-		return omitRollbackSection(planMD)
-	}
-
-	norm := normalizeLF(planMD)
-	lines := strings.Split(norm, "\n")
-
-	type h2Sec struct {
-		title string
-		lines []string
-	}
-	var secs []h2Sec
-	var cur *h2Sec
-	inFence := false
-	fenceChar := byte(0)
-	fenceLen := 0
-
-	for _, l := range lines {
-		trimmed := strings.TrimLeft(l, " \t")
-		if isFenceToggle(trimmed, &inFence, &fenceChar, &fenceLen) {
-			if cur != nil {
-				cur.lines = append(cur.lines, l)
-			}
-			continue
-		}
-		if !inFence {
-			if level, title, ok := parseATXHeading(trimmed); ok && level == 2 {
-				secs = append(secs, h2Sec{title: strings.TrimSpace(title), lines: []string{l}})
-				cur = &secs[len(secs)-1]
-				continue
-			}
-		}
-		if cur != nil {
-			cur.lines = append(cur.lines, l)
-		}
-	}
-
-	var out []string
-	for _, s := range secs {
-		switch strings.ToLower(s.title) {
-		case "daemons", "security posture", "performance posture", "version notes":
-			out = append(out, strings.TrimSpace(strings.Join(s.lines, "\n")))
-		case "blocks":
-			if sliced := sliceBlocksForSlug(s.lines, slug); sliced != "" {
-				out = append(out, sliced)
-			}
-		}
-	}
-	return strings.Join(out, "\n\n")
-}
-
-func sliceBlocksForSlug(blockLines []string, slug string) string {
-	var out []string
-	inIntro := true
-	capturing := false
-	inFence := false
-	fenceChar := byte(0)
-	fenceLen := 0
-
-	for _, l := range blockLines {
-		trimmed := strings.TrimLeft(l, " \t")
-		if isFenceToggle(trimmed, &inFence, &fenceChar, &fenceLen) {
-			if inIntro || capturing {
-				out = append(out, l)
-			}
-			continue
-		}
-		if !inFence {
-			if level, title, ok := parseATXHeading(trimmed); ok && level == 3 {
-				inIntro = false
-				hdrSlug, isDevHdr := extractBlockHeaderSlug(title)
-				capturing = isDevHdr && hdrSlug == slug
-				if capturing {
-					out = append(out, l)
-				}
-				continue
-			}
-		}
-		if inIntro || capturing {
-			out = append(out, l)
-		}
-	}
-	return strings.TrimSpace(strings.Join(out, "\n"))
-}
-
-func omitRollbackSection(planMD string) string {
-	lines := strings.Split(normalizeLF(planMD), "\n")
-	var out []string
-	skip := false
-	inFence := false
-	fenceChar := byte(0)
-	fenceLen := 0
-
-	for _, l := range lines {
-		trimmed := strings.TrimLeft(l, " \t")
-		if isFenceToggle(trimmed, &inFence, &fenceChar, &fenceLen) {
-			if !skip {
-				out = append(out, l)
-			}
-			continue
-		}
-		if !inFence {
-			if level, title, ok := parseATXHeading(trimmed); ok && level == 2 {
-				skip = strings.EqualFold(strings.TrimSpace(title), "rollback")
-			}
-		}
-		if !skip {
-			out = append(out, l)
-		}
-	}
-	return strings.TrimSpace(strings.Join(out, "\n"))
 }

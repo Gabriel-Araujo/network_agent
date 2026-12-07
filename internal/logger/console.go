@@ -57,7 +57,7 @@ func newConsoleHandler(cfg Config) slog.Handler {
 	// fazer com o escape.
 	var w io.Writer = os.Stderr
 	if cfg.ConsoleTee != nil {
-		w = io.MultiWriter(os.Stderr, cfg.ConsoleTee)
+		w = teeWriter{primary: os.Stderr, tee: cfg.ConsoleTee}
 	}
 	return &consoleHandler{
 		w:        w,
@@ -66,6 +66,29 @@ func newConsoleHandler(cfg Config) slog.Handler {
 		color:    useColor(cfg.Color, os.Stderr),
 		maxValue: cfg.MaxValue,
 	}
+}
+
+// teeWriter entrega os mesmos bytes a primary e tee de forma independente.
+//
+// Não usa io.MultiWriter porque ele aborta no primeiro erro: no Windows, a
+// build de produção da UI compila com -H windowsgui (sem console acoplado),
+// onde os.Stderr.Write falha com handle inválido — com io.MultiWriter, o
+// ConsoleTee (a gaveta de Logs) nunca recebia uma única linha.
+type teeWriter struct {
+	primary io.Writer
+	tee     io.Writer
+}
+
+func (t teeWriter) Write(p []byte) (int, error) {
+	n, err1 := t.primary.Write(p)
+	_, err2 := t.tee.Write(p)
+	if err1 != nil {
+		return n, err1
+	}
+	if err2 != nil {
+		return 0, err2
+	}
+	return len(p), nil
 }
 
 // useColor resolve o tri-state uma vez, na construção. auto sonda o TTY para

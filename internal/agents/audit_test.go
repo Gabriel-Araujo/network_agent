@@ -526,34 +526,46 @@ func TestHasSecurityRegression(t *testing.T) {
 	}
 }
 
-func TestAuditRenderStageAndDevice(t *testing.T) {
+func TestAuditRenderStageAndSpec(t *testing.T) {
 	cleanFRR := "frr defaults traditional\nhostname R1\n!\nrouter bgp 65100\n bgp router-id 10.0.0.1\nexit\n"
 
 	if errs := auditRenderStage(map[string]string{"frr.conf": cleanFRR}); len(errs) != 0 {
 		t.Fatalf("clean frr.conf unexpected errs: %v", errs)
 	}
 
-	t.Run("auditRenderDevice exige correspondência 1-para-1 e valida conteúdo", func(t *testing.T) {
-		target := DeviceRenderTarget{Slug: "rr1", Files: []string{"frr.conf", "daemons"}}
-		if errs := auditRenderDevice(target, map[string]string{
-			"frr.conf": cleanFRR,
-			"daemons":  "zebra=yes\nbgpd=yes\n",
+	t.Run("auditRenderSpec exige correspondência 1-para-1 em multi-device e valida conteúdo", func(t *testing.T) {
+		spec := PlanRenderSpec{
+			IsMulti: true,
+			Targets: []DeviceRenderTarget{
+				{Slug: "rr1", Files: []string{"frr.conf", "daemons"}},
+				{Slug: "leaf1", Files: []string{"frr.conf"}},
+			},
+		}
+		if errs := auditRenderSpec(spec, map[string]string{
+			"rr1/frr.conf":   cleanFRR,
+			"rr1/daemons":    "zebra=yes\nbgpd=yes\n",
+			"leaf1/frr.conf": cleanFRR,
 		}); len(errs) != 0 {
 			t.Fatalf("esperava aprovação 1-para-1, obteve %v", errs)
 		}
 
-		errs := auditRenderDevice(target, map[string]string{
-			"frr.conf":   cleanFRR,
-			"vtysh.conf": "service integrated-vtysh-config\n",
+		errs := auditRenderSpec(spec, map[string]string{
+			"rr1/frr.conf":   cleanFRR,
+			"rr1/vtysh.conf": "service integrated-vtysh-config\n",
+			"leaf1/frr.conf": cleanFRR,
 		})
-		if !containsSubstring(errs, `"daemons"`) || !containsSubstring(errs, `"vtysh.conf"`) {
+		if !containsSubstring(errs, `"rr1/daemons"`) || !containsSubstring(errs, `"rr1/vtysh.conf"`) {
 			t.Fatalf("esperava erros de ausente e extra, obteve %v", errs)
 		}
 
-		errsLineNums := auditRenderDevice(DeviceRenderTarget{Slug: "rr1", Files: []string{"frr.conf", "daemons", "vtysh.conf"}}, map[string]string{
-			"frr.conf":   "   1 | frr defaults traditional\n",
-			"daemons":    "   1 | zebra=yes\n",
-			"vtysh.conf": "   1 | service integrated-vtysh-config\n",
+		lineNumSpec := PlanRenderSpec{
+			IsMulti: true,
+			Targets: []DeviceRenderTarget{{Slug: "rr1", Files: []string{"frr.conf", "daemons", "vtysh.conf"}}},
+		}
+		errsLineNums := auditRenderSpec(lineNumSpec, map[string]string{
+			"rr1/frr.conf":   "   1 | frr defaults traditional\n",
+			"rr1/daemons":    "   1 | zebra=yes\n",
+			"rr1/vtysh.conf": "   1 | service integrated-vtysh-config\n",
 		})
 		if len(errsLineNums) < 3 {
 			t.Fatalf("esperava rejeição de numeração de linha nos 3 arquivos, obteve %v", errsLineNums)

@@ -272,17 +272,14 @@ func TestRunStoreRecoverableFailureAndPerDevicePrimitives(t *testing.T) {
 	}
 	store := NewRunStore(filepath.Join(t.TempDir(), "runs", "builder"))
 
-	// WriteStageFiles preserva dispositivos já gravados e limpa em erro de I/O.
-	if err := store.WriteStageFiles(StageRender, map[string][]byte{
-		"rr1/frr.conf": []byte("hostname rr1\n"),
-		"rr1/daemons":  []byte("bgpd=yes\n"),
-	}); err != nil {
-		t.Fatalf("WriteStageFiles rr1: %v", err)
-	}
-	if err := store.WriteStageFiles(StageRender, map[string][]byte{
+	// ReplaceStageArtifacts grava todos os dispositivos de uma só vez e remove
+	// artefatos/subdiretórios obsoletos em passadas seguintes.
+	if err := store.ReplaceStageArtifacts(StageRender, map[string][]byte{
+		"rr1/frr.conf":   []byte("hostname rr1\n"),
+		"rr1/daemons":    []byte("bgpd=yes\n"),
 		"leaf1/frr.conf": []byte("hostname leaf1\n"),
 	}); err != nil {
-		t.Fatalf("WriteStageFiles leaf1: %v", err)
+		t.Fatalf("ReplaceStageArtifacts multi: %v", err)
 	}
 
 	got, err := store.ListArtifacts(StageRender)
@@ -294,48 +291,29 @@ func TestRunStoreRecoverableFailureAndPerDevicePrimitives(t *testing.T) {
 		t.Fatalf("ListArtifacts = %v, want %v", got, want)
 	}
 
-	// Erro de I/O no meio de WriteStageFiles para leaf2: pré-cria diretório no lugar de leaf2/frr.conf
-	// para forçar falha no 2º arquivo ("leaf2/frr.conf" vem depois de "leaf2/daemons" em ordem alfabética).
+	// Ao substituir por um conjunto menor, leaf1/frr.conf e o diretório vazio leaf1/ são removidos.
+	if err := store.ReplaceStageArtifacts(StageRender, map[string][]byte{
+		"rr1/frr.conf": []byte("hostname rr1\n"),
+		"rr1/daemons":  []byte("bgpd=yes\n"),
+	}); err != nil {
+		t.Fatalf("ReplaceStageArtifacts prune: %v", err)
+	}
 	stageDir, err := store.StageDir(StageRender)
 	if err != nil {
 		t.Fatalf("StageDir: %v", err)
 	}
-	if err := os.MkdirAll(filepath.Join(stageDir, "leaf2", "frr.conf"), 0o700); err != nil {
-		t.Fatalf("mkdir blocker: %v", err)
-	}
-	err = store.WriteStageFiles(StageRender, map[string][]byte{
-		"leaf2/daemons":  []byte("bgpd=yes\n"),
-		"leaf2/frr.conf": []byte("hostname leaf2\n"),
-	})
-	if err == nil {
-		t.Fatalf("esperava erro de I/O quando destino é diretório")
-	}
-	// leaf2/daemons (já gravado na mesma chamada) deve ter sido limpo; rr1 e leaf1 intactos.
-	if store.HasArtifact(StageRender, "leaf2/daemons") {
-		t.Errorf("leaf2/daemons não foi limpo após falha parcial em WriteStageFiles")
-	}
-	if !store.HasArtifact(StageRender, "rr1/frr.conf") || !store.HasArtifact(StageRender, "leaf1/frr.conf") {
-		t.Errorf("dispositivos anteriores rr1/leaf1 foram afetados indevidamente")
-	}
-	_ = os.RemoveAll(filepath.Join(stageDir, "leaf2"))
-
-	// RemoveStageFiles remove arquivos e subdiretório vazio.
-	if err := store.RemoveStageFiles(StageRender, []string{"leaf1/frr.conf"}); err != nil {
-		t.Fatalf("RemoveStageFiles: %v", err)
-	}
 	if _, err := os.Stat(filepath.Join(stageDir, "leaf1")); !os.IsNotExist(err) {
-		t.Errorf("subdiretório vazio leaf1/ não foi removido")
+		t.Errorf("subdiretório vazio leaf1/ não foi removido por ReplaceStageArtifacts")
 	}
 
-	// FormatStatus exibe failed_stage, último erro e dispositivos já renderizados.
+	// FormatStatus exibe failed_stage e último erro.
 	st := RunState{
-		Tech:                   "bgp",
-		Status:                 RunStatusFailedStage,
-		CurrentStage:           StageRender,
-		LastError:              "erro simulado no leaf1",
-		FailedKind:             StageFailureFormat,
-		RenderPlanHash:         "abc123",
-		RenderCompletedDevices: []string{"rr1"},
+		Tech:           "bgp",
+		Status:         RunStatusFailedStage,
+		CurrentStage:   StageRender,
+		LastError:      "erro simulado no render",
+		FailedKind:     StageFailureFormat,
+		RenderPlanHash: "abc123",
 	}
 	if err := store.SaveState(&st); err != nil {
 		t.Fatalf("SaveState: %v", err)
@@ -346,8 +324,7 @@ func TestRunStoreRecoverableFailureAndPerDevicePrimitives(t *testing.T) {
 	}
 	for _, sub := range []string{
 		"Status: failed_stage",
-		"Dispositivos já renderizados: rr1",
-		"Último erro: erro simulado no leaf1",
+		"Último erro: erro simulado no render",
 		"- 04-render: falhou (",
 	} {
 		if !strings.Contains(status, sub) {

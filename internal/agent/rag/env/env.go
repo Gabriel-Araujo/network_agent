@@ -4,17 +4,23 @@ import (
 	"bufio"
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/Gabriel-Araujo/network_agent/internal/agent/rag"
 	"github.com/Gabriel-Araujo/network_agent/internal/agent/rag/retriever"
+	"github.com/Gabriel-Araujo/network_agent/internal/config"
 	"github.com/Gabriel-Araujo/network_agent/internal/paths"
 	"github.com/Gabriel-Araujo/network_agent/pkg/db"
 )
 
 // LoadEnv lê as variáveis usadas pelo retriever. Para cada chave,
-// prioriza a variável de ambiente real; se ausente, tenta o arquivo .env
-// na raiz do repositório (mesma convenção de internal/llm/config.go).
+// prioriza a variável de ambiente real; se ausente, procura em arquivos .env
+// nesta ordem:
+//  1. ~/.network_agent/.env (diretório de dados do app — config.Dir())
+//  2. .env ao lado do executável
+//  3. .env na raiz do repositório (paths.RepoFile(".env"))
+//  4. .env no diretório de trabalho atual
 func LoadEnv() (datasourceURL, embeddingModel string) {
 	datasourceURL = firstNonEmpty(os.Getenv("DATABASE_URL"), envFileValue("DATABASE_URL"))
 	embeddingModel = firstNonEmpty(os.Getenv("EMBEDDING_MODEL"), envFileValue("EMBEDDING_MODEL"))
@@ -24,14 +30,48 @@ func LoadEnv() (datasourceURL, embeddingModel string) {
 	return datasourceURL, embeddingModel
 }
 
-// envFileValue lê do .env na raiz do repo a chave dada (sem sobrecarregar
-// variáveis de ambiente). Retorna string vazia se não houver.
+// envFileValue lê a chave dada do primeiro arquivo .env candidato que a defina
+// (sem sobrecarregar variáveis de ambiente). Retorna string vazia se não houver.
 func envFileValue(key string) string {
-	envPath, err := paths.RepoFile(".env")
-	if err != nil {
-		return ""
+	return readFirstEnvKey(envFileCandidates(), key)
+}
+
+func envFileCandidates() []string {
+	var candidates []string
+	if dir := config.Dir(); dir != "" {
+		candidates = append(candidates, filepath.Join(dir, ".env"))
 	}
-	return ReadEnvKey(envPath, key)
+	if exe, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), ".env"))
+		if resolved, rErr := filepath.EvalSymlinks(exe); rErr == nil && resolved != exe {
+			candidates = append(candidates, filepath.Join(filepath.Dir(resolved), ".env"))
+		}
+	}
+	if repoEnv, err := paths.RepoFile(".env"); err == nil {
+		candidates = append(candidates, repoEnv)
+	}
+	if wd, err := os.Getwd(); err == nil {
+		candidates = append(candidates, filepath.Join(wd, ".env"))
+	}
+	return candidates
+}
+
+func readFirstEnvKey(filePaths []string, key string) string {
+	seen := make(map[string]struct{}, len(filePaths))
+	for _, p := range filePaths {
+		if p == "" {
+			continue
+		}
+		clean := filepath.Clean(p)
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		if v := ReadEnvKey(clean, key); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // ReadEnvKey lê uma chave KEY=value de um arquivo .env, ignorando linhas

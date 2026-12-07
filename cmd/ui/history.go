@@ -444,9 +444,6 @@ func classifyTurnError(cause error) *history.AgentError {
 	var stageErr *agents.StageError
 	if errors.As(cause, &stageErr) {
 		scope := stageErr.Stage
-		if strings.TrimSpace(stageErr.Device) != "" {
-			scope = fmt.Sprintf("%s (%s)", stageErr.Stage, stageErr.Device)
-		}
 		why := stageErr.Error()
 		if stageErr.Cause != nil {
 			why = stageErr.Cause.Error()

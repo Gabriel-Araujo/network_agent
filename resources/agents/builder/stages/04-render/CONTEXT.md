@@ -1,14 +1,15 @@
 ---
 name: 04-render
 executor: llm
-description: Emits frr.conf and daemons from the approved plan, one target FRR device per call.
+description: Emits all planned FRR configuration files (frr.conf, daemons, vtysh.conf) from the approved plan in a single pass.
 ---
 
 # Render
 
-Turns the approved plan into FRR configuration artifacts for **one target FRR
-device** per call. The plan already passed a human checkpoint, so this stage
-executes it rather than reconsidering it.
+Turns the approved plan into ALL planned FRR configuration artifacts in a
+**single pass** (single-device root layout or multi-device `<slug>/` layout).
+The plan already passed a human checkpoint, so this stage executes it rather
+than reconsidering it.
 
 ## Inputs
 
@@ -20,21 +21,23 @@ executes it rather than reconsidering it.
 | Tech pack | `../../../skills/frr-file-builder/references/{{TECH}}/examples/` | Named in `../03-plan/example.md` | Canonical shape |
 | Previous stage | `../02-evidence/evidence.json` | Full file | Syntax for the version of record |
 | Previous stage | `../01-intent/brief.json` | Full file | Authoritative topology facts (ASNs, IPs, loopbacks, peer relationships) |
-| Previous stage | `../03-plan/plan.md` | Full file | What to emit for the target device |
-| Retry only | `../04-render/` | All files | Previous rendered artifacts for the target device to patch surgically on retry |
-| Retry only | `../05-validate/report.json` | `findings[]` | What failed for the target device, on a retry pass |
+| Previous stage | `../03-plan/plan.md` | Full file | Complete approved plan and `## Files touched` list |
+| Retry only | `../04-render/` | All files | Previous rendered artifacts to patch surgically on retry |
+| Retry only | `../05-validate/report.json` | `findings[]` | What failed in validation, on a retry pass |
 
 ## Process
 
-1. Emit the exact bare artifacts requested for the single target FRR device
-   named in the `## Target Device` directive at the end of the user prompt:
-   - Always emit `frr.conf` as a single integrated FRR configuration for this
-     target router ONLY (never emit configurations for other routers or
-     external peers).
-   - Emit `daemons` and/or `vtysh.conf` ONLY when explicitly listed in the
-     `## Target Device` required artifacts list.
-   - Always use bare filenames (`frr.conf`, `daemons`, `vtysh.conf`). The
-     Walker handles any per-device directory prefix when writing to disk.
+1. Emit ALL FRR configuration artifacts listed in `## Files touched` of
+   `plan.md` (and reiterated in the closed list of `## Output Format (Walker Contract)`)
+   in a **single response**:
+   - **Single managed FRR device**: emit bare root filenames (`frr.conf`, plus
+     `daemons` and/or `vtysh.conf` ONLY when listed in `## Files touched`).
+   - **Multi-device topology (2+ managed FRR routers)**: emit `<slug>/frr.conf`
+     for every managed FRR router listed in `## Files touched`, plus
+     `<slug>/daemons` and/or `<slug>/vtysh.conf` ONLY on devices where listed.
+     Never mix root filenames with `<slug>/...` paths, never combine multiple
+     routers into one `frr.conf`, and never emit configs for external peers
+     (`managed: false`).
    - Follow the header, ordering, Shared objects, Secrets, and Warnings rules
      in `SKILL.md` and `syntax.md`. Never emit `frr version`.
    - In FRR BGP, `neighbor <target> remote-as <ASN>` MUST use a bare IPv4/IPv6
@@ -49,7 +52,7 @@ executes it rather than reconsidering it.
    `0.0.0.0/0` or `203.0.113.0/24`) must not carry `le` or `ge`. Replace
    generic placeholders such as `<IN-NAME>`/`<OUT-NAME>` with descriptive
    names. If an example illustrates two roles (such as reflector and client),
-   emit ONLY the role that belongs to this target router.
+   apply each role only to the router(s) that own that role in `plan.md`.
 3. Introduce nothing the plan does not list. Noticing a missing block, stop
    and name it. A render that invents invalidates the approval checkpoint.
 4. Give every line carrying a timer, limit, or threshold a `!` comment on its
@@ -67,17 +70,18 @@ executes it rather than reconsidering it.
    - `vtysh.conf` carries `service integrated-vtysh-config`.
 7. Save to the stage folder.
 
-On a retry, start from the previous artifacts for this target device (shown
-with reference line numbers matching `report.json`) and fix ONLY the findings
-reported for this device. Re-emit all required bare artifacts for this device
-cleanly WITHOUT line numbers. No wholesale rewrite of unaffected sections.
+On a retry, start from the previous rendered artifacts in `../04-render/`
+(shown with reference line numbers matching `report.json`) and fix ONLY the
+findings reported in `report.json`. Re-emit ALL planned artifacts cleanly
+WITHOUT line numbers, preserving unaffected files and sections verbatim (no
+wholesale rewrite).
 
 ## Audit
 
 | Check | Pass Condition |
 |-------|---------------|
-| Exact target files | Every bare artifact listed in `## Target Device` is emitted, and nothing extra |
-| Plan conformance | Every planned block for the target router is emitted, nothing unplanned emitted |
+| Exact planned files | Every path listed in `## Files touched` of `plan.md` is emitted, and nothing extra |
+| Plan conformance | Every planned block for every managed router is emitted, nothing unplanned emitted |
 | Declaration order | Every policy object is defined before the block referencing it |
 | Protocol completeness | Every planned session, adjacency, or profile carries the activation and binding lines required by `syntax.md` |
 | Secrets | No password, `key-string`, or placeholder (`{{...}}`, `<SECRET>`) appears in any output file; omitted secrets carry `! WARNING:` |
@@ -87,6 +91,6 @@ cleanly WITHOUT line numbers. No wholesale rewrite of unaffected sections.
 
 | Artifact | Location | Format |
 |----------|----------|--------|
-| Config | `frr.conf` | Integrated FRR configuration for the target device (bare filename; Walker prefixes `<slug>/` in multi-device topologies) |
-| Daemons | `daemons` | Only when listed in `## Target Device` (`<daemon>=yes\|no`) |
-| vtysh | `vtysh.conf` | Only when listed in `## Target Device` (`service integrated-vtysh-config`) |
+| Config | `frr.conf` | Integrated FRR configuration (root `frr.conf` for single device, or `<slug>/frr.conf` per managed device in multi-device topologies) |
+| Daemons | `daemons` | Only when listed in `## Files touched` (`<daemon>=yes\|no`; root or `<slug>/daemons`) |
+| vtysh | `vtysh.conf` | Only when listed in `## Files touched` (`service integrated-vtysh-config`; root or `<slug>/vtysh.conf`) |

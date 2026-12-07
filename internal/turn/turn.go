@@ -444,7 +444,7 @@ var retrieval = retrieve
 func retrieve(ctx context.Context, agent *agentapi.Agent, input string, filters rag.Filters) ([]rag.Result, string, error) {
 	dsn, _ := env.LoadEnv()
 	if dsn == "" {
-		return nil, "", fmt.Errorf("DATABASE_URL missing — add it to .env or export it in the environment")
+		return nil, "", fmt.Errorf("DATABASE_URL missing — add it to ~/.network_agent/.env, .env, or export it in the environment")
 	}
 
 	// Embeddings come from LoadEmbbedAgent (LM Studio on localhost:1234),

@@ -239,9 +239,6 @@ func ownsRun(st agents.RunState, convID string) bool {
 }
 
 func stageStatusLabel(stageName string) string {
-	if strings.HasPrefix(stageName, agents.StageRender+" — ") {
-		return fmt.Sprintf("Builder: gerando configuração FRR (%s)", stageName)
-	}
 	switch stageName {
 	case agents.StageIntent:
 		return "Builder: analisando pedido (01-intent)"

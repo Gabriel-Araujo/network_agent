@@ -12,7 +12,6 @@ import (
 	"strings"
 
 	"github.com/Gabriel-Araujo/network_agent/internal/frr/container"
-	"github.com/Gabriel-Araujo/network_agent/internal/frr/validate"
 	"github.com/Gabriel-Araujo/network_agent/internal/history"
 	"github.com/google/uuid"
 	"github.com/openai/openai-go/v3/responses"
@@ -30,8 +29,6 @@ const (
 	// MaxRenderRetries é o teto de round-trips 04-render <-> 05-validate
 	// (total máximo de 3 execuções: round_trip 0, 1 e 2).
 	MaxRenderRetries = 2
-
-	renderRootDeviceKey = "_root"
 )
 
 var (
@@ -53,7 +50,6 @@ var (
 // errors.Is (ErrStageFailed, ErrEnvelopeParse, ErrStageAudit, context.*).
 type StageError struct {
 	Stage       string
-	Device      string
 	Kind        StageFailureKind
 	Recoverable bool
 	HasPlan     bool
@@ -64,14 +60,10 @@ func (e *StageError) Error() string {
 	if e == nil {
 		return ""
 	}
-	scope := e.Stage
-	if e.Device != "" {
-		scope = fmt.Sprintf("%s (%s)", e.Stage, e.Device)
-	}
 	if e.Cause != nil {
-		return fmt.Sprintf("%s (%s): %v", ErrStageFailed, scope, e.Cause)
+		return fmt.Sprintf("%s (%s): %v", ErrStageFailed, e.Stage, e.Cause)
 	}
-	return fmt.Sprintf("%s (%s)", ErrStageFailed, scope)
+	return fmt.Sprintf("%s (%s)", ErrStageFailed, e.Stage)
 }
 
 func (e *StageError) Unwrap() []error {
@@ -325,7 +317,6 @@ func (w *Walker) Resume(ctx context.Context, req ResumeRequest) (*WalkResult, er
 			state.FailedKind = ""
 			state.RenderRetries = 0
 			state.RenderPlanHash = ""
-			state.RenderCompletedDevices = nil
 			if err := w.run.SaveState(&state); err != nil {
 				return acc, err
 			}
@@ -373,7 +364,6 @@ func (w *Walker) resumeWithRevise(ctx context.Context, state *RunState, rawFeedb
 	state.FailedKind = ""
 	state.RenderRetries = 0
 	state.RenderPlanHash = ""
-	state.RenderCompletedDevices = nil
 	if err := w.run.SaveState(state); err != nil {
 		return acc, err
 	}
@@ -550,12 +540,12 @@ func (w *Walker) resumeRetryFromStage(ctx context.Context, state *RunState, acc 
 
 func (w *Walker) runIntentStage(ctx context.Context, state *RunState, isResume bool, acc *WalkResult) (*WalkResult, error) {
 	if err := ctx.Err(); err != nil {
-		return w.failStage(state, acc, StageIntent, "", StageFailureCanceled, err)
+		return w.failStage(state, acc, StageIntent, StageFailureCanceled, err)
 	}
 
 	intentStage, err := w.requireStage(StageIntent)
 	if err != nil {
-		return w.failStage(state, acc, StageIntent, "", StageFailureOperational, err)
+		return w.failStage(state, acc, StageIntent, StageFailureOperational, err)
 	}
 
 	var userTurn, extra string
@@ -576,7 +566,7 @@ func (w *Walker) runIntentStage(ctx context.Context, state *RunState, isResume b
 		Resume:   assembleResume,
 	}, extra, acc)
 	if err != nil {
-		return w.failStage(state, acc, StageIntent, "", failKind, err)
+		return w.failStage(state, acc, StageIntent, failKind, err)
 	}
 
 	if q := strings.TrimSpace(artifacts["questions.md"]); q != "" {
@@ -586,7 +576,7 @@ func (w *Walker) runIntentStage(ctx context.Context, state *RunState, isResume b
 		state.LastError = ""
 		state.FailedKind = ""
 		if err := w.run.SaveState(state); err != nil {
-			return w.failStage(state, acc, StageIntent, "", StageFailureOperational, err)
+			return w.failStage(state, acc, StageIntent, StageFailureOperational, err)
 		}
 		acc.State = *state
 		acc.Status = state.Status
@@ -600,12 +590,12 @@ func (w *Walker) runIntentStage(ctx context.Context, state *RunState, isResume b
 
 func (w *Walker) runEvidenceAndPlan(ctx context.Context, state *RunState, acc *WalkResult) (*WalkResult, error) {
 	if err := ctx.Err(); err != nil {
-		return w.failStage(state, acc, StageEvidence, "", StageFailureCanceled, err)
+		return w.failStage(state, acc, StageEvidence, StageFailureCanceled, err)
 	}
 
 	state.CurrentStage = StageEvidence
 	if err := w.run.SaveState(state); err != nil {
-		return w.failStage(state, acc, StageEvidence, "", StageFailureOperational, err)
+		return w.failStage(state, acc, StageEvidence, StageFailureOperational, err)
 	}
 
 	w.notifyStage(StageEvidence)
@@ -618,7 +608,7 @@ func (w *Walker) runEvidenceAndPlan(ctx context.Context, state *RunState, acc *W
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			kind = StageFailureCanceled
 		}
-		return w.failStage(state, acc, StageEvidence, "", kind, err)
+		return w.failStage(state, acc, StageEvidence, kind, err)
 	}
 	if evOut != nil && evOut.Warning != "" {
 		acc.Warnings = appendUniqueString(acc.Warnings, evOut.Warning)
@@ -629,17 +619,17 @@ func (w *Walker) runEvidenceAndPlan(ctx context.Context, state *RunState, acc *W
 
 func (w *Walker) runPlanStage(ctx context.Context, state *RunState, isResume bool, feedback string, acc *WalkResult) (*WalkResult, error) {
 	if err := ctx.Err(); err != nil {
-		return w.failStage(state, acc, StagePlan, "", StageFailureCanceled, err)
+		return w.failStage(state, acc, StagePlan, StageFailureCanceled, err)
 	}
 
 	planStage, err := w.requireStage(StagePlan)
 	if err != nil {
-		return w.failStage(state, acc, StagePlan, "", StageFailureOperational, err)
+		return w.failStage(state, acc, StagePlan, StageFailureOperational, err)
 	}
 
 	state.CurrentStage = StagePlan
 	if err := w.run.SaveState(state); err != nil {
-		return w.failStage(state, acc, StagePlan, "", StageFailureOperational, err)
+		return w.failStage(state, acc, StagePlan, StageFailureOperational, err)
 	}
 
 	extra := ""
@@ -654,7 +644,7 @@ func (w *Walker) runPlanStage(ctx context.Context, state *RunState, isResume boo
 		Resume:   isResume,
 	}, extra, acc)
 	if err != nil {
-		return w.failStage(state, acc, StagePlan, "", failKind, err)
+		return w.failStage(state, acc, StagePlan, failKind, err)
 	}
 
 	planMD := artifacts["plan.md"]
@@ -667,7 +657,7 @@ func (w *Walker) runPlanStage(ctx context.Context, state *RunState, isResume boo
 	state.LastError = ""
 	state.FailedKind = ""
 	if err := w.run.SaveState(state); err != nil {
-		return w.failStage(state, acc, StagePlan, "", StageFailureOperational, err)
+		return w.failStage(state, acc, StagePlan, StageFailureOperational, err)
 	}
 
 	stageDir, _ := w.run.StageDir(StagePlan)
@@ -685,68 +675,50 @@ func (w *Walker) runRenderValidateAndReview(
 	spec PlanRenderSpec,
 	planMD string,
 	acc *WalkResult,
-	allowPartialReuse bool,
+	allowRetryResume bool,
 ) (*WalkResult, error) {
 	renderStage, err := w.requireStage(StageRender)
 	if err != nil {
-		return w.failStage(state, acc, StageRender, "", StageFailureOperational, err)
+		return w.failStage(state, acc, StageRender, StageFailureOperational, err)
 	}
 
 	curHash := hashPlanMarkdown(planMD)
 	startRoundTrip := 0
-	var prevReport *ValidationReport
 
-	if allowPartialReuse && curHash == state.RenderPlanHash {
-		verified := w.verifyCompletedDevicesOnDisk(spec, state.RenderCompletedDevices)
-		if state.RenderRetries > 0 {
-			if rep, ok := w.loadValidationReport(); ok && len(verified) > 0 {
-				startRoundTrip = state.RenderRetries
-				repCopy := rep
-				prevReport = &repCopy
-				state.RenderCompletedDevices = verified
-				if err := w.run.SaveState(state); err != nil {
-					return w.failStage(state, acc, StageRender, "", StageFailureOperational, err)
-				}
-			} else {
-				// Sem report.json consistente ou sem progresso válido: recomeça do zero.
-				if err := w.resetRenderProgress(state, curHash); err != nil {
-					return w.failStage(state, acc, StageRender, "", StageFailureOperational, err)
-				}
-			}
-		} else if len(verified) > 0 {
-			state.RenderCompletedDevices = verified
-			if err := w.run.SaveState(state); err != nil {
-				return w.failStage(state, acc, StageRender, "", StageFailureOperational, err)
-			}
+	if allowRetryResume && curHash == state.RenderPlanHash &&
+		state.RenderRetries > 0 && state.RenderRetries <= w.maxRenderRetries &&
+		w.allExpectedRenderFilesExist(spec) {
+		if rep, ok := w.loadValidationReport(); ok && !rep.Pass {
+			startRoundTrip = state.RenderRetries
 		} else {
 			if err := w.resetRenderProgress(state, curHash); err != nil {
-				return w.failStage(state, acc, StageRender, "", StageFailureOperational, err)
+				return w.failStage(state, acc, StageRender, StageFailureOperational, err)
 			}
 		}
 	} else {
 		if err := w.resetRenderProgress(state, curHash); err != nil {
-			return w.failStage(state, acc, StageRender, "", StageFailureOperational, err)
+			return w.failStage(state, acc, StageRender, StageFailureOperational, err)
 		}
 	}
 
 	for roundTrip := startRoundTrip; roundTrip <= w.maxRenderRetries; roundTrip++ {
 		if err := ctx.Err(); err != nil {
-			return w.failStage(state, acc, StageRender, "", StageFailureCanceled, err)
+			return w.failStage(state, acc, StageRender, StageFailureCanceled, err)
 		}
 
 		state.CurrentStage = StageRender
 		state.RenderRetries = roundTrip
 		state.RenderPlanHash = curHash
 		if err := w.run.SaveState(state); err != nil {
-			return w.failStage(state, acc, StageRender, "", StageFailureOperational, err)
+			return w.failStage(state, acc, StageRender, StageFailureOperational, err)
 		}
 
-		if err := w.runRenderPass(ctx, renderStage, state, spec, roundTrip, prevReport, acc); err != nil {
+		if err := w.runRenderPass(ctx, renderStage, state, spec, roundTrip, acc); err != nil {
 			var se *StageError
 			if errors.As(err, &se) {
 				return acc, se
 			}
-			return w.failStage(state, acc, StageRender, "", StageFailureOperational, err)
+			return w.failStage(state, acc, StageRender, StageFailureOperational, err)
 		}
 
 		valOut, done, res, vErr := w.runValidateStep(ctx, state, roundTrip, acc)
@@ -760,15 +732,9 @@ func (w *Walker) runRenderValidateAndReview(
 			return w.runReviewAndFinish(ctx, state, spec, acc)
 		}
 
-		// Prepara o próximo round-trip cirúrgico (roundTrip + 1): marca dispositivos
-		// saudáveis como já concluídos e re-renderiza apenas os afetados por SeverityError.
-		repCopy := valOut.Report
-		prevReport = &repCopy
-		affected := selectAffectedDevices(spec, repCopy.Findings)
-		state.RenderCompletedDevices = healthyDeviceKeys(spec, affected)
 		state.RenderRetries = roundTrip + 1
 		if err := w.run.SaveState(state); err != nil {
-			return w.failStage(state, acc, StageRender, "", StageFailureOperational, err)
+			return w.failStage(state, acc, StageRender, StageFailureOperational, err)
 		}
 	}
 
@@ -794,14 +760,11 @@ func (w *Walker) runValidateThenContinue(
 		return w.runReviewAndFinish(ctx, state, spec, acc)
 	}
 
-	// Continua para o próximo round-trip cirúrgico no 04-render.
-	repCopy := valOut.Report
-	affected := selectAffectedDevices(spec, repCopy.Findings)
-	state.RenderCompletedDevices = healthyDeviceKeys(spec, affected)
+	// Continua para o próximo round-trip de correção no 04-render em passada única.
 	state.RenderRetries = roundTrip + 1
 	state.CurrentStage = StageRender
 	if err := w.run.SaveState(state); err != nil {
-		return w.failStage(state, acc, StageRender, "", StageFailureOperational, err)
+		return w.failStage(state, acc, StageRender, StageFailureOperational, err)
 	}
 	return w.runRenderValidateAndReview(ctx, state, spec, planMD, acc, true)
 }
@@ -813,14 +776,14 @@ func (w *Walker) runValidateStep(
 	acc *WalkResult,
 ) (*ValidateOutcome, bool, *WalkResult, error) {
 	if err := ctx.Err(); err != nil {
-		res, fErr := w.failStage(state, acc, StageValidate, "", StageFailureCanceled, err)
+		res, fErr := w.failStage(state, acc, StageValidate, StageFailureCanceled, err)
 		return nil, false, res, fErr
 	}
 
 	state.CurrentStage = StageValidate
 	state.RenderRetries = roundTrip
 	if err := w.run.SaveState(state); err != nil {
-		res, fErr := w.failStage(state, acc, StageValidate, "", StageFailureOperational, err)
+		res, fErr := w.failStage(state, acc, StageValidate, StageFailureOperational, err)
 		return nil, false, res, fErr
 	}
 
@@ -835,11 +798,11 @@ func (w *Walker) runValidateStep(
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			kind = StageFailureCanceled
 		}
-		res, fErr := w.failStage(state, acc, StageValidate, "", kind, err)
+		res, fErr := w.failStage(state, acc, StageValidate, kind, err)
 		return nil, false, res, fErr
 	}
 	if valOut == nil {
-		res, fErr := w.failStage(state, acc, StageValidate, "", StageFailureOperational, errors.New("resultado de validação nulo"))
+		res, fErr := w.failStage(state, acc, StageValidate, StageFailureOperational, errors.New("resultado de validação nulo"))
 		return nil, false, res, fErr
 	}
 	if valOut.Warning != "" {
@@ -857,7 +820,7 @@ func (w *Walker) runValidateStep(
 		state.LastError = ""
 		state.FailedKind = ""
 		if err := w.run.SaveState(state); err != nil {
-			res, fErr := w.failStage(state, acc, StageValidate, "", StageFailureOperational, err)
+			res, fErr := w.failStage(state, acc, StageValidate, StageFailureOperational, err)
 			return nil, false, res, fErr
 		}
 		acc.State = *state
@@ -872,17 +835,17 @@ func (w *Walker) runValidateStep(
 
 func (w *Walker) runReviewAndFinish(ctx context.Context, state *RunState, spec PlanRenderSpec, acc *WalkResult) (*WalkResult, error) {
 	if err := ctx.Err(); err != nil {
-		return w.failStage(state, acc, StageReview, "", StageFailureCanceled, err)
+		return w.failStage(state, acc, StageReview, StageFailureCanceled, err)
 	}
 
 	reviewStage, err := w.requireStage(StageReview)
 	if err != nil {
-		return w.failStage(state, acc, StageReview, "", StageFailureOperational, err)
+		return w.failStage(state, acc, StageReview, StageFailureOperational, err)
 	}
 
 	state.CurrentStage = StageReview
 	if err := w.run.SaveState(state); err != nil {
-		return w.failStage(state, acc, StageReview, "", StageFailureOperational, err)
+		return w.failStage(state, acc, StageReview, StageFailureOperational, err)
 	}
 
 	reviewArtifacts, failKind, err := w.executeLLMStage(ctx, reviewStage, state.Tech, AssembleOptions{
@@ -890,7 +853,7 @@ func (w *Walker) runReviewAndFinish(ctx context.Context, state *RunState, spec P
 		Run:  w.run,
 	}, "", acc)
 	if err != nil {
-		return w.failStage(state, acc, StageReview, "", failKind, err)
+		return w.failStage(state, acc, StageReview, failKind, err)
 	}
 
 	// Coleta autoritativa: exclusivamente os caminhos declarados em PlanRenderSpec + README.md.
@@ -900,7 +863,7 @@ func (w *Walker) runReviewAndFinish(ctx context.Context, state *RunState, spec P
 	for _, relPath := range expectedPaths {
 		text, rErr := w.run.ReadArtifactText(StageRender, relPath)
 		if rErr != nil {
-			return w.failStage(state, acc, StageReview, "", StageFailureOperational, fmt.Errorf("artefato planejado %s ausente em %s: %w", relPath, StageRender, rErr))
+			return w.failStage(state, acc, StageReview, StageFailureOperational, fmt.Errorf("artefato planejado %s ausente em %s: %w", relPath, StageRender, rErr))
 		}
 		rendered[relPath] = text
 		renderedOrder = append(renderedOrder, relPath)
@@ -920,7 +883,7 @@ func (w *Walker) runReviewAndFinish(ctx context.Context, state *RunState, spec P
 	state.LastError = ""
 	state.FailedKind = ""
 	if err := w.run.SaveState(state); err != nil {
-		return w.failStage(state, acc, StageReview, "", StageFailureOperational, err)
+		return w.failStage(state, acc, StageReview, StageFailureOperational, err)
 	}
 
 	acc.State = *state
@@ -939,82 +902,100 @@ func (w *Walker) runRenderPass(
 	state *RunState,
 	spec PlanRenderSpec,
 	roundTrip int,
-	prevReport *ValidationReport,
 	acc *WalkResult,
 ) error {
+	if err := ctx.Err(); err != nil {
+		_, fErr := w.failStage(state, acc, StageRender, StageFailureCanceled, err)
+		return fErr
+	}
 	if w.llm == nil {
-		_, err := w.failStage(state, acc, StageRender, "", StageFailureOperational, errors.New("cliente LLM não configurado no Walker"))
+		_, err := w.failStage(state, acc, StageRender, StageFailureOperational, errors.New("cliente LLM não configurado no Walker"))
 		return err
 	}
 
-	completedSet := make(map[string]bool, len(state.RenderCompletedDevices))
-	for _, k := range state.RenderCompletedDevices {
-		completedSet[k] = true
-	}
+	w.notifyStage(StageRender)
 
-	var pending []DeviceRenderTarget
-	for _, tgt := range spec.Targets {
-		if !completedSet[renderDeviceKey(tgt)] {
-			pending = append(pending, tgt)
-		}
+	stageCtx, err := AssembleStageContext(w.agent, renderStage, AssembleOptions{
+		Tech:  state.Tech,
+		Run:   w.run,
+		Retry: roundTrip > 0,
+	})
+	if err != nil {
+		_, fErr := w.failStage(state, acc, StageRender, StageFailureOperational, fmt.Errorf("montando contexto: %w", err))
+		return fErr
 	}
 
 	retryExtraNotes := ""
 	if roundTrip > 0 {
-		retryExtraNotes = "- This is a RETRY pass: fix ONLY the validation findings reported for this target device in `report.json` without rewriting unaffected sections. NEVER include line numbers in your emitted `<artifact>` content."
+		retryExtraNotes = "- This is a RETRY pass: fix ONLY the validation findings reported in `report.json`, preserve unaffected files and sections verbatim, and re-emit ALL planned artifacts cleanly. NEVER include line numbers in your emitted `<artifact>` content."
 	}
 
-	for i, tgt := range pending {
+	sysPrompt := stageCtx.SystemPrompt + "\n\n---\n\n" + FormatRenderOutputContract(spec, retryExtraNotes)
+	baseMessages := []StageMessage{
+		{Role: "system", Content: sysPrompt},
+		{Role: "user", Content: stageCtx.UserPrompt},
+	}
+	messages := slices.Clone(baseMessages)
+
+	stageCallCtx := withStageLabel(ctx, StageRender)
+	for attempt := 1; attempt <= w.maxFormatAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			_, fErr := w.failStage(state, acc, StageRender, tgt.Slug, StageFailureCanceled, err)
+			_, fErr := w.failStage(state, acc, StageRender, StageFailureCanceled, err)
 			return fErr
 		}
 
-		stageLabel := StageRender
-		if spec.IsMulti {
-			w.notifyStage(fmt.Sprintf("%s — %s, %d/%d", StageRender, tgt.Slug, i+1, len(pending)))
-			stageLabel = fmt.Sprintf("%s (%s)", StageRender, tgt.Slug)
-		} else {
-			w.notifyStage(StageRender)
-		}
+		resp, err := w.llm(stageCallCtx, messages)
+		appendThinkingSessions(acc, resp.Thinking, StageRender)
+		acc.Usage = SumUsage(acc.Usage, resp.Usage)
+		acc.ContextPeak = MaxContextPeak(acc.ContextPeak, resp.Usage)
 
-		var prevBare map[string]string
-		var devFindings []validate.Finding
-		if roundTrip > 0 {
-			prevBare = w.readDevicePreviousArtifacts(tgt, spec.IsMulti)
-			if prevReport != nil {
-				devFindings = filterFindingsForDevice(prevReport.Findings, tgt, spec.IsMulti)
-			}
-		}
-
-		stageCtx, err := AssembleRenderDeviceContext(
-			w.agent,
-			renderStage,
-			state.Tech,
-			w.run,
-			tgt,
-			spec.IsMulti,
-			prevBare,
-			devFindings,
-			retryExtraNotes,
-		)
 		if err != nil {
-			_, fErr := w.failStage(state, acc, StageRender, tgt.Slug, StageFailureOperational, fmt.Errorf("montando contexto: %w", err))
-			return fErr
-		}
-
-		bareFiles, failKind, err := w.executeRenderDevice(ctx, stageLabel, stageCtx, tgt, acc)
-		if err != nil {
-			_, fErr := w.failStage(state, acc, StageRender, tgt.Slug, failKind, err)
-			return fErr
-		}
-
-		payloads := make(map[string][]byte, len(bareFiles))
-		for base, content := range bareFiles {
-			relPath := base
-			if spec.IsMulti && tgt.Slug != "" {
-				relPath = tgt.Slug + "/" + base
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				cause := err
+				if ctx.Err() != nil {
+					cause = ctx.Err()
+				}
+				_, fErr := w.failStage(state, acc, StageRender, StageFailureCanceled, cause)
+				return fErr
 			}
+			_, fErr := w.failStage(state, acc, StageRender, StageFailureLLM, fmt.Errorf("tentativa %d: chamada LLM falhou: %w", attempt, err))
+			return fErr
+		}
+
+		artifacts, parseErr := ParseRenderArtifactEnvelope(resp.Text, spec)
+		if parseErr != nil {
+			if attempt == w.maxFormatAttempts {
+				_, fErr := w.failStage(state, acc, StageRender, StageFailureFormat, fmt.Errorf("após %d tentativa(s): %w", attempt, parseErr))
+				return fErr
+			}
+			// Janela deslizante de 1 tentativa falha.
+			messages = []StageMessage{
+				baseMessages[0],
+				baseMessages[1],
+				{Role: "assistant", Content: resp.Text},
+				{Role: "user", Content: FormatRenderCorrectionPrompt(parseErr, nil, spec)},
+			}
+			continue
+		}
+
+		auditErrs := auditRenderSpec(spec, artifacts)
+		if len(auditErrs) > 0 {
+			if attempt == w.maxFormatAttempts {
+				_, fErr := w.failStage(state, acc, StageRender, StageFailureAudit, fmt.Errorf("após %d tentativa(s): %w: %s", attempt, ErrStageAudit, strings.Join(auditErrs, "; ")))
+				return fErr
+			}
+			// Janela deslizante de 1 tentativa falha.
+			messages = []StageMessage{
+				baseMessages[0],
+				baseMessages[1],
+				{Role: "assistant", Content: resp.Text},
+				{Role: "user", Content: FormatRenderCorrectionPrompt(nil, auditErrs, spec)},
+			}
+			continue
+		}
+
+		payloads := make(map[string][]byte, len(artifacts))
+		for relPath, content := range artifacts {
 			norm := normalizeLF(content)
 			if strings.TrimSpace(norm) == "" {
 				payloads[relPath] = []byte{}
@@ -1026,89 +1007,15 @@ func (w *Walker) runRenderPass(
 			}
 		}
 
-		if err := w.run.WriteStageFiles(StageRender, payloads); err != nil {
-			_, fErr := w.failStage(state, acc, StageRender, tgt.Slug, StageFailureOperational, fmt.Errorf("gravando artefatos: %w", err))
+		if err := w.run.ReplaceStageArtifacts(StageRender, payloads); err != nil {
+			_, fErr := w.failStage(state, acc, StageRender, StageFailureOperational, fmt.Errorf("gravando artefatos: %w", err))
 			return fErr
 		}
-
-		state.RenderCompletedDevices = appendUniqueString(state.RenderCompletedDevices, renderDeviceKey(tgt))
-		if err := w.run.SaveState(state); err != nil {
-			_, fErr := w.failStage(state, acc, StageRender, tgt.Slug, StageFailureOperational, err)
-			return fErr
-		}
+		return nil
 	}
 
-	return nil
-}
-
-func (w *Walker) executeRenderDevice(
-	ctx context.Context,
-	stageLabel string,
-	stageCtx *StageContext,
-	target DeviceRenderTarget,
-	acc *WalkResult,
-) (map[string]string, StageFailureKind, error) {
-	baseMessages := []StageMessage{
-		{Role: "system", Content: stageCtx.SystemPrompt},
-		{Role: "user", Content: stageCtx.UserPrompt},
-	}
-	messages := slices.Clone(baseMessages)
-
-	stageCallCtx := withStageLabel(ctx, stageLabel)
-	for attempt := 1; attempt <= w.maxFormatAttempts; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return nil, StageFailureCanceled, err
-		}
-
-		resp, err := w.llm(stageCallCtx, messages)
-		appendThinkingSessions(acc, resp.Thinking, stageLabel)
-		acc.Usage = SumUsage(acc.Usage, resp.Usage)
-		acc.ContextPeak = MaxContextPeak(acc.ContextPeak, resp.Usage)
-
-		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				if ctx.Err() != nil {
-					return nil, StageFailureCanceled, ctx.Err()
-				}
-				return nil, StageFailureCanceled, err
-			}
-			return nil, StageFailureLLM, fmt.Errorf("tentativa %d: chamada LLM falhou: %w", attempt, err)
-		}
-
-		bareFiles, _, parseErr := ParseDeviceArtifactEnvelope(resp.Text, target)
-		if parseErr != nil {
-			if attempt == w.maxFormatAttempts {
-				return nil, StageFailureFormat, fmt.Errorf("após %d tentativa(s): %w", attempt, parseErr)
-			}
-			// Janela deslizante de 1 tentativa falha.
-			messages = []StageMessage{
-				baseMessages[0],
-				baseMessages[1],
-				{Role: "assistant", Content: resp.Text},
-				{Role: "user", Content: FormatRenderDeviceCorrectionPrompt(parseErr, nil, target)},
-			}
-			continue
-		}
-
-		auditErrs := auditRenderDevice(target, bareFiles)
-		if len(auditErrs) > 0 {
-			if attempt == w.maxFormatAttempts {
-				return nil, StageFailureAudit, fmt.Errorf("após %d tentativa(s): %w: %s", attempt, ErrStageAudit, strings.Join(auditErrs, "; "))
-			}
-			// Janela deslizante de 1 tentativa falha.
-			messages = []StageMessage{
-				baseMessages[0],
-				baseMessages[1],
-				{Role: "assistant", Content: resp.Text},
-				{Role: "user", Content: FormatRenderDeviceCorrectionPrompt(nil, auditErrs, target)},
-			}
-			continue
-		}
-
-		return bareFiles, "", nil
-	}
-
-	return nil, StageFailureOperational, errors.New("tentativas esgotadas")
+	_, fErr := w.failStage(state, acc, StageRender, StageFailureOperational, errors.New("tentativas esgotadas"))
+	return fErr
 }
 
 func (w *Walker) executeLLMStage(ctx context.Context, st Stage, tech string, opts AssembleOptions, extraNotes string, acc *WalkResult) (map[string]string, StageFailureKind, error) {
@@ -1223,7 +1130,7 @@ func appendThinkingSessions(acc *WalkResult, sessions []history.ThinkingSession,
 	}
 }
 
-func (w *Walker) failStage(state *RunState, acc *WalkResult, stage, device string, kind StageFailureKind, cause error) (*WalkResult, error) {
+func (w *Walker) failStage(state *RunState, acc *WalkResult, stage string, kind StageFailureKind, cause error) (*WalkResult, error) {
 	if kind == "" {
 		kind = StageFailureOperational
 	}
@@ -1240,7 +1147,6 @@ func (w *Walker) failStage(state *RunState, acc *WalkResult, stage, device strin
 
 	return acc, &StageError{
 		Stage:       stage,
-		Device:      device,
 		Kind:        kind,
 		Recoverable: saveErr == nil,
 		HasPlan:     w.hasNonEmptyPlan(),
@@ -1273,40 +1179,7 @@ func (w *Walker) resetRenderProgress(state *RunState, planHash string) error {
 	}
 	state.RenderRetries = 0
 	state.RenderPlanHash = planHash
-	state.RenderCompletedDevices = nil
 	return w.run.SaveState(state)
-}
-
-func (w *Walker) verifyCompletedDevicesOnDisk(spec PlanRenderSpec, completed []string) []string {
-	if len(completed) == 0 {
-		return nil
-	}
-	doneSet := make(map[string]bool, len(completed))
-	for _, k := range completed {
-		doneSet[k] = true
-	}
-	var verified []string
-	for _, tgt := range spec.Targets {
-		key := renderDeviceKey(tgt)
-		if !doneSet[key] {
-			continue
-		}
-		allOK := true
-		for _, base := range tgt.Files {
-			relPath := base
-			if spec.IsMulti && tgt.Slug != "" {
-				relPath = tgt.Slug + "/" + base
-			}
-			if !w.hasNonEmptyArtifact(StageRender, relPath) {
-				allOK = false
-				break
-			}
-		}
-		if allOK {
-			verified = append(verified, key)
-		}
-	}
-	return verified
 }
 
 func (w *Walker) allExpectedRenderFilesExist(spec PlanRenderSpec) bool {
@@ -1316,20 +1189,6 @@ func (w *Walker) allExpectedRenderFilesExist(spec PlanRenderSpec) bool {
 		}
 	}
 	return len(spec.ExpectedPaths()) > 0
-}
-
-func (w *Walker) readDevicePreviousArtifacts(tgt DeviceRenderTarget, isMulti bool) map[string]string {
-	prev := make(map[string]string, len(tgt.Files))
-	for _, base := range tgt.Files {
-		relPath := base
-		if isMulti && tgt.Slug != "" {
-			relPath = tgt.Slug + "/" + base
-		}
-		if txt, err := w.run.ReadArtifactText(StageRender, relPath); err == nil {
-			prev[base] = txt
-		}
-	}
-	return prev
 }
 
 func (w *Walker) loadValidationReport() (ValidationReport, bool) {
@@ -1356,83 +1215,6 @@ func (w *Walker) hasNonEmptyArtifact(stage, name string) bool {
 func hashPlanMarkdown(planMD string) string {
 	sum := sha256.Sum256([]byte(normalizeLF(planMD)))
 	return hex.EncodeToString(sum[:])
-}
-
-func renderDeviceKey(tgt DeviceRenderTarget) string {
-	if tgt.Slug != "" {
-		return tgt.Slug
-	}
-	return renderRootDeviceKey
-}
-
-func selectAffectedDevices(spec PlanRenderSpec, findings []validate.Finding) map[string]bool {
-	known := make(map[string]bool, len(spec.Targets))
-	for _, t := range spec.Targets {
-		known[renderDeviceKey(t)] = true
-	}
-	allDevices := func() map[string]bool {
-		out := make(map[string]bool, len(spec.Targets))
-		for _, t := range spec.Targets {
-			out[renderDeviceKey(t)] = true
-		}
-		return out
-	}
-
-	affected := make(map[string]bool)
-	errorCount := 0
-	for _, f := range findings {
-		if f.Severity != validate.SeverityError {
-			continue
-		}
-		errorCount++
-		normFile := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(f.File), `\`, "/"), "./")
-		if normFile == "" {
-			return allDevices()
-		}
-		if !spec.IsMulti {
-			affected[renderRootDeviceKey] = true
-			continue
-		}
-		slash := strings.IndexByte(normFile, '/')
-		if slash <= 0 {
-			return allDevices()
-		}
-		slug := normFile[:slash]
-		if !known[slug] {
-			return allDevices()
-		}
-		affected[slug] = true
-	}
-	if errorCount == 0 || len(affected) == 0 {
-		return allDevices()
-	}
-	return affected
-}
-
-func healthyDeviceKeys(spec PlanRenderSpec, affected map[string]bool) []string {
-	var out []string
-	for _, t := range spec.Targets {
-		key := renderDeviceKey(t)
-		if !affected[key] {
-			out = append(out, key)
-		}
-	}
-	return out
-}
-
-func filterFindingsForDevice(findings []validate.Finding, target DeviceRenderTarget, isMulti bool) []validate.Finding {
-	if !isMulti {
-		return slices.Clone(findings)
-	}
-	prefix := target.Slug + "/"
-	var out []validate.Finding
-	for _, f := range findings {
-		normFile := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(f.File), `\`, "/"), "./")
-		if normFile == "" || strings.HasPrefix(normFile, prefix) {
-			out = append(out, f)
-		}
-	}
-	return out
 }
 
 func (w *Walker) validatePlanExampleBeforeRender(renderStage Stage, tech string) error {

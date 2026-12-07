@@ -34,6 +34,40 @@ func TestConsoleTee(t *testing.T) {
 	}
 }
 
+// TestConsoleTeeWhenStderrFails fixa o comportamento da build de produção no
+// Windows (-H windowsgui): sem console acoplado, os.Stderr.Write falha com
+// handle inválido, e o ConsoleTee (a gaveta de Logs da UI) precisa continuar
+// recebendo as linhas mesmo assim.
+func TestConsoleTeeWhenStderrFails(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	_ = r.Close()
+	_ = w.Close() // fecha antes do Write para forçar falha em os.Stderr.Write.
+
+	orig := os.Stderr
+	os.Stderr = w
+	t.Cleanup(func() {
+		os.Stderr = orig
+		current.Store(nil)
+	})
+
+	var tee bytes.Buffer
+	Init(Config{
+		Level:      LevelInfo,
+		Console:    true,
+		Color:      ColorAuto,
+		MaxValue:   defaultMaxValue,
+		ConsoleTee: &tee,
+	})
+	Named("UI").Info("o app subiu em windowsgui", "k", "v")
+
+	if !strings.Contains(tee.String(), "o app subiu em windowsgui") {
+		t.Fatalf("o ConsoleTee perdeu a linha quando stderr falhou: %q", tee.String())
+	}
+}
+
 // TestConsoleWithoutTee é o outro lado: campo nil, console sozinho. É o que o
 // cmd/cli, o ingester e o chucker fazem, e eles não mudaram em nada.
 func TestConsoleWithoutTee(t *testing.T) {

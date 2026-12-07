@@ -64,8 +64,9 @@ func allowsMarkdownFences(filename string) bool {
 }
 
 // FormatOutputContractBlock gera o bloco `## Output Format (Walker Contract)`
-// anexado à Layer 3 (system prompt) dos Stages `executor: llm` (exceto o laço
-// por dispositivo do 04-render, que usa FormatRenderDeviceOutputContract).
+// anexado à Layer 3 (system prompt) dos Stages `executor: llm` com nomes nus
+// (01-intent, 03-plan, 06-review). O Stage 04-render usa
+// FormatRenderOutputContract, que carrega a lista fechada de PlanRenderSpec.
 func FormatOutputContractBlock(policy StageOutputPolicy, extraNotes string) string {
 	var b strings.Builder
 	b.WriteString("## Output Format (Walker Contract)\n\n")
@@ -89,18 +90,34 @@ func FormatOutputContractBlock(policy StageOutputPolicy, extraNotes string) stri
 	return strings.TrimRight(b.String(), "\n")
 }
 
-// FormatRenderDeviceOutputContract gera o bloco fixo `## Output Format (Walker Contract)`
-// para o Stage `04-render` no Mecanismo (A). O texto é 100% invariante entre
-// todos os dispositivos de uma mesma passada (preservando o KV/prefix cache).
-func FormatRenderDeviceOutputContract(extraNotes string) string {
+// FormatRenderOutputContract gera o bloco `## Output Format (Walker Contract)`
+// para o Stage `04-render` em passada única, listando o conjunto fechado exato
+// de caminhos planejados em PlanRenderSpec (layout raiz em single-device ou
+// `<slug>/<arquivo>` em multi-device).
+func FormatRenderOutputContract(spec PlanRenderSpec, extraNotes string) string {
+	expected := spec.ExpectedPaths()
+	quoted := make([]string, len(expected))
+	for i, p := range expected {
+		quoted[i] = "`" + p + "`"
+	}
+
 	var b strings.Builder
 	b.WriteString("## Output Format (Walker Contract)\n\n")
-	b.WriteString("You have no file-writing tools. Return every output artifact wrapped in explicit `<artifact path=\"...\">` tags:\n\n")
-	b.WriteString("<artifact path=\"FILENAME\">\nCONTENT\n</artifact>\n\n")
+	b.WriteString("You have no file-writing tools. Return ALL planned output artifacts in a single response, each wrapped in explicit `<artifact path=\"...\">` tags:\n\n")
+	if spec.IsMulti {
+		b.WriteString("<artifact path=\"SLUG/FILENAME\">\nCONTENT\n</artifact>\n\n")
+	} else {
+		b.WriteString("<artifact path=\"FILENAME\">\nCONTENT\n</artifact>\n\n")
+	}
 	b.WriteString("Rules:\n")
 	b.WriteString("- Emit ONLY `<artifact path=\"...\">...</artifact>` blocks (no prose outside the tags).\n")
-	b.WriteString("- Emit ONLY the exact bare filenames listed in the `## Target Device` section at the end of the user prompt (never emit directory prefixes, never emit other devices, never emit `README.md`, `plan.md`, or `review.md`).\n")
-	b.WriteString("- Allowed bare filenames in this stage: `frr.conf` (always required), plus `daemons` and `vtysh.conf` ONLY when explicitly listed in `## Target Device`.\n")
+	b.WriteString("- Required artifacts (EXACT closed list — emit EVERY listed file and NOTHING else): " + strings.Join(quoted, ", ") + ".\n")
+	if spec.IsMulti {
+		b.WriteString("- Multi-device layout: use the exact `<slug>/<filename>` paths listed above (lowercase `[a-z0-9-]` directory slugs). NEVER emit bare root filenames, NEVER emit external peers, and NEVER omit any planned device.\n")
+	} else {
+		b.WriteString("- Single-device layout: use the exact bare root filenames listed above (no directory prefixes).\n")
+	}
+	b.WriteString("- Do NOT emit `daemons` or `vtysh.conf` where not listed above, and NEVER emit per-daemon files (`bgpd.conf`, `ospfd.conf`), `README.md`, `plan.md`, or `review.md`.\n")
 	b.WriteString("- NEVER wrap the content of `frr.conf`, `daemons`, or `vtysh.conf` in Markdown code fences (no ```).")
 	if trimmed := strings.TrimSpace(extraNotes); trimmed != "" {
 		b.WriteString("\n" + trimmed)
@@ -171,25 +188,24 @@ func ParseArtifactEnvelope(raw string, policy StageOutputPolicy) (map[string]str
 	return artifacts, nil
 }
 
-// ParseDeviceArtifactEnvelope extrai e valida estritamente os blocos
-// `<artifact path="...">...</artifact>` emitidos para um único dispositivo alvo
-// no Stage `04-render` (Mecanismo A).
+// ParseRenderArtifactEnvelope extrai e valida estritamente todos os blocos
+// `<artifact path="...">...</artifact>` emitidos em passada única pelo Stage
+// `04-render` contra a lista fechada de caminhos de `spec.ExpectedPaths()`.
 //
-// Aplica a tolerância cirúrgica provada empiricamente: em multi-device
-// (`target.Slug != ""`), se o modelo ecoar `<target.Slug>/<base>` (comparação
-// exata com o próprio slug alvo), normaliza para `<base>` e retorna
-// `normalizedOwnSlug = true`. Qualquer outro subdiretório, `README.md`, cerca
-// Markdown, duplicata ou arquivo fora de `target.Files` falha com
-// `ErrEnvelopeParse`.
-func ParseDeviceArtifactEnvelope(raw string, target DeviceRenderTarget) (map[string]string, bool, error) {
-	norm := normalizeLF(raw)
-	expectedSet := make(map[string]bool, len(target.Files))
-	for _, f := range target.Files {
-		expectedSet[f] = true
+// Exige correspondência exata 1-para-1 (layout raiz em single-device ou
+// `<slug>/<arquivo>` em multi-device): qualquer arquivo extra (incluindo
+// `README.md`, peers externos, `daemons`/`vtysh.conf` não planejados ou slugs
+// inválidos/maiúsculos), faltante, duplicado, cerca Markdown ou tag não fechada
+// falha com `ErrEnvelopeParse`.
+func ParseRenderArtifactEnvelope(raw string, spec PlanRenderSpec) (map[string]string, error) {
+	expected := spec.ExpectedPaths()
+	expectedSet := make(map[string]bool, len(expected))
+	for _, p := range expected {
+		expectedSet[p] = true
 	}
 
-	artifacts := make(map[string]string, len(target.Files))
-	normalizedOwnSlug := false
+	norm := normalizeLF(raw)
+	artifacts := make(map[string]string, len(expected))
 
 	pos := 0
 	for {
@@ -202,7 +218,7 @@ func ParseDeviceArtifactEnvelope(raw string, target DeviceRenderTarget) (map[str
 		bodyStart := pos + loc[1]
 		endRel := strings.Index(norm[bodyStart:], artifactCloseTag)
 		if endRel < 0 {
-			return nil, normalizedOwnSlug, fmt.Errorf("%w: tag <artifact path=%q> não fechada (falta </artifact>)", ErrEnvelopeParse, rawPath)
+			return nil, fmt.Errorf("%w: tag <artifact path=%q> não fechada (falta </artifact>)", ErrEnvelopeParse, rawPath)
 		}
 
 		body := norm[bodyStart : bodyStart+endRel]
@@ -211,49 +227,42 @@ func ParseDeviceArtifactEnvelope(raw string, target DeviceRenderTarget) (map[str
 		pos = bodyStart + endRel + len(artifactCloseTag)
 
 		if rawPath == "" || strings.Contains(rawPath, `\`) || strings.Contains(rawPath, "..") {
-			return nil, normalizedOwnSlug, fmt.Errorf("%w: caminho de artefato inválido %q (emita apenas nomes nus exigidos: %s)", ErrEnvelopeParse, rawPath, strings.Join(target.Files, ", "))
+			return nil, fmt.Errorf("%w: caminho de artefato inválido %q (esperados apenas: %s)", ErrEnvelopeParse, rawPath, strings.Join(expected, ", "))
 		}
 
 		cleanPath := strings.TrimPrefix(rawPath, "./")
-		base := cleanPath
-		if strings.Contains(cleanPath, "/") {
-			parts := strings.Split(cleanPath, "/")
-			if len(parts) == 2 && target.Slug != "" && parts[0] == target.Slug && expectedSet[parts[1]] {
-				base = parts[1]
-				normalizedOwnSlug = true
-			} else {
-				return nil, normalizedOwnSlug, fmt.Errorf("%w: caminho com diretório inesperado %q (emita apenas nomes nus para este dispositivo alvo: %s)", ErrEnvelopeParse, rawPath, strings.Join(target.Files, ", "))
-			}
+		if _, _, err := splitArtifactPath(cleanPath); err != nil {
+			return nil, fmt.Errorf("%w: caminho de artefato inválido %q (%v; esperados apenas: %s)", ErrEnvelopeParse, rawPath, err, strings.Join(expected, ", "))
 		}
 
-		if !expectedSet[base] {
-			return nil, normalizedOwnSlug, fmt.Errorf("%w: artefato não permitido %q (esperados apenas: %s; remova <artifact path=%q>)", ErrEnvelopeParse, rawPath, strings.Join(target.Files, ", "), rawPath)
+		if !expectedSet[cleanPath] {
+			return nil, fmt.Errorf("%w: artefato não permitido %q (esperados apenas: %s; remova <artifact path=%q>)", ErrEnvelopeParse, rawPath, strings.Join(expected, ", "), rawPath)
 		}
-		if _, dup := artifacts[base]; dup {
-			return nil, normalizedOwnSlug, fmt.Errorf("%w: artefato duplicado %q", ErrEnvelopeParse, base)
+		if _, dup := artifacts[cleanPath]; dup {
+			return nil, fmt.Errorf("%w: artefato duplicado %q", ErrEnvelopeParse, cleanPath)
 		}
 		if strings.TrimSpace(body) != "" && artifactFenceRE.MatchString(body) {
-			return nil, normalizedOwnSlug, fmt.Errorf("%w: artefato %q contém cercas Markdown (```); emita apenas o conteúdo cru dentro de <artifact>", ErrEnvelopeParse, base)
+			return nil, fmt.Errorf("%w: artefato %q contém cercas Markdown (```); emita apenas o conteúdo cru dentro de <artifact>", ErrEnvelopeParse, cleanPath)
 		}
 
-		artifacts[base] = body
+		artifacts[cleanPath] = body
 	}
 
 	if len(artifacts) == 0 {
-		return nil, normalizedOwnSlug, fmt.Errorf("%w: nenhum bloco <artifact path=\"...\">...</artifact> encontrado na resposta", ErrEnvelopeParse)
+		return nil, fmt.Errorf("%w: nenhum bloco <artifact path=\"...\">...</artifact> encontrado na resposta", ErrEnvelopeParse)
 	}
 
 	var missing []string
-	for _, req := range target.Files {
+	for _, req := range expected {
 		if _, ok := artifacts[req]; !ok {
 			missing = append(missing, req)
 		}
 	}
 	if len(missing) > 0 {
-		return nil, normalizedOwnSlug, fmt.Errorf("%w: artefato(s) obrigatório(s) ausente(s): %s", ErrEnvelopeParse, strings.Join(missing, ", "))
+		return nil, fmt.Errorf("%w: artefato(s) obrigatório(s) ausente(s): %s", ErrEnvelopeParse, strings.Join(missing, ", "))
 	}
 
-	return artifacts, normalizedOwnSlug, nil
+	return artifacts, nil
 }
 
 // unwrapOuterMarkdownFence remove uma cerca externa redundante (```markdown,
@@ -358,19 +367,25 @@ func FormatCorrectionPrompt(parseErr error, auditErrs []string, policy StageOutp
 	return b.String()
 }
 
-// FormatRenderDeviceCorrectionPrompt monta a mensagem de correção enviada ao
-// modelo quando uma tentativa por dispositivo do Stage `04-render` falha no
-// envelope ou na auditoria mecânica.
-func FormatRenderDeviceCorrectionPrompt(parseErr error, auditErrs []string, target DeviceRenderTarget) string {
+// FormatRenderCorrectionPrompt monta a mensagem de correção enviada ao modelo
+// quando uma tentativa do Stage `04-render` em passada única falha no envelope
+// ou na auditoria mecânica.
+func FormatRenderCorrectionPrompt(parseErr error, auditErrs []string, spec PlanRenderSpec) string {
+	expected := spec.ExpectedPaths()
 	var b strings.Builder
-	b.WriteString("Your previous response failed validation and was rejected. Fix ONLY the issues below and re-emit ONLY the exact bare artifacts required for this target device in `<artifact path=\"...\">...</artifact>` tags:\n\n")
+	b.WriteString("Your previous response failed validation and was rejected. Fix ONLY the issues below and re-emit ALL planned artifacts in a single response using `<artifact path=\"...\">...</artifact>` tags:\n\n")
 	if parseErr != nil {
 		b.WriteString("- Format error: " + parseErr.Error() + "\n")
 	}
 	for _, e := range auditErrs {
 		b.WriteString("- Audit error: " + e + "\n")
 	}
-	b.WriteString("\nExact required bare filenames for this call: " + strings.Join(target.Files, ", "))
-	b.WriteString("\nDo NOT emit directory prefixes, do NOT emit other devices, do NOT emit README.md, and do NOT wrap content in Markdown code fences (```).")
+	b.WriteString("\nExact required artifact paths for this stage: " + strings.Join(expected, ", "))
+	if spec.IsMulti {
+		b.WriteString("\nUse the exact `<slug>/<filename>` paths listed above. Do NOT emit bare root filenames or extra files.")
+	} else {
+		b.WriteString("\nUse the exact bare root filenames listed above. Do NOT emit directory prefixes or extra files.")
+	}
+	b.WriteString("\nDo NOT emit README.md, do NOT copy reference line numbers, and do NOT wrap content in Markdown code fences (```).")
 	return b.String()
 }

@@ -767,8 +767,8 @@ func TestWalkerRenderValidateRetryLoopFixesOnSecondPass(t *testing.T) {
 	if res.State.RenderRetries != 1 {
 		t.Errorf("RenderRetries = %d, want 1", res.State.RenderRetries)
 	}
-	// Verifica que Retry only injetou artefatos anteriores do dispositivo alvo e findings[] de report.json.
-	for _, want := range []string{"Retry only: previous artifacts for this target device", "MISSING-OUT", "static.dangling_ref"} {
+	// Verifica que Retry only injetou artefatos anteriores numerados e findings[] de report.json.
+	for _, want := range []string{"Retry only: ../04-render/", "### frr.conf", "MISSING-OUT", "static.dangling_ref"} {
 		if !strings.Contains(secondRenderUserPrompt, want) {
 			t.Errorf("2ª passagem de 04-render não recebeu %q no UserPrompt", want)
 		}
@@ -1249,20 +1249,6 @@ frr-reload.py --reload /etc/frr/frr.conf
 	testMultiDaemons = "bgpd=yes\nbfdd=yes\n"
 )
 
-func extractTargetSlugFromPrompt(usr string) string {
-	const prefix = "- Target FRR router slug: `"
-	idx := strings.Index(usr, prefix)
-	if idx < 0 {
-		return ""
-	}
-	rest := usr[idx+len(prefix):]
-	end := strings.Index(rest, "`")
-	if end < 0 {
-		return ""
-	}
-	return rest[:end]
-}
-
 func makeMultiDeviceFRR(slug string) string {
 	return fmt.Sprintf(`frr defaults traditional
 hostname %s
@@ -1274,12 +1260,26 @@ router bgp 65001
 `, strings.ToUpper(slug))
 }
 
-func TestWalkerMechanismAMultiDeviceSixRoutersAndAuthoritativeCollection(t *testing.T) {
+func makeMulti6RenderFiles() map[string]string {
+	return map[string]string{
+		"rr1/frr.conf":   makeMultiDeviceFRR("rr1"),
+		"rr1/daemons":    testMultiDaemons,
+		"rr2/frr.conf":   makeMultiDeviceFRR("rr2"),
+		"rr2/daemons":    testMultiDaemons,
+		"leaf1/frr.conf": makeMultiDeviceFRR("leaf1"),
+		"leaf2/frr.conf": makeMultiDeviceFRR("leaf2"),
+		"leaf3/frr.conf": makeMultiDeviceFRR("leaf3"),
+		"leaf4/frr.conf": makeMultiDeviceFRR("leaf4"),
+	}
+}
+
+func TestWalkerSinglePassMultiDeviceSixRoutersAndAuthoritativeCollection(t *testing.T) {
 	ag, run := setupRealBuilderEnv(t)
 
 	var stagesVisited []string
-	var renderSystemPrompts []string
-	var renderedSlugs []string
+	renderCalls := 0
+	var renderSystemPrompt string
+	var renderUserPrompt string
 
 	llm := func(ctx context.Context, msgs []StageMessage) (StageLLMResponse, error) {
 		sys := msgs[0].Content
@@ -1298,24 +1298,13 @@ func TestWalkerMechanismAMultiDeviceSixRoutersAndAuthoritativeCollection(t *test
 				Thinking: []history.ThinkingSession{{Label: stageLabelFromContext(ctx), Content: "plan"}},
 			}, nil
 		case strings.Contains(sys, "# Render"):
-			slug := extractTargetSlugFromPrompt(usr)
-			renderedSlugs = append(renderedSlugs, slug)
-			renderSystemPrompts = append(renderSystemPrompts, sys)
-			files := map[string]string{"frr.conf": makeMultiDeviceFRR(slug)}
-			if slug == "rr1" || slug == "rr2" {
-				files["daemons"] = testMultiDaemons
-			}
-			// Simula tolerância <own-slug>/ no rr2 para cobrir o caminho no Walker.
-			if slug == "rr2" {
-				files = map[string]string{
-					"rr2/frr.conf": makeMultiDeviceFRR(slug),
-					"rr2/daemons":  testMultiDaemons,
-				}
-			}
+			renderCalls++
+			renderSystemPrompt = sys
+			renderUserPrompt = usr
 			return StageLLMResponse{
-				Text:     wrapArtifacts(files),
-				Usage:    makeUsage(1500, 150),
-				Thinking: []history.ThinkingSession{{Label: stageLabelFromContext(ctx), Content: "render " + slug}},
+				Text:     wrapArtifacts(makeMulti6RenderFiles()),
+				Usage:    makeUsage(2400, 600),
+				Thinking: []history.ThinkingSession{{Label: stageLabelFromContext(ctx), Content: "render all 6"}},
 			}, nil
 		case strings.Contains(sys, "# Review"):
 			// Injeta arquivo órfão em 04-render/ para provar coleta autoritativa.
@@ -1353,36 +1342,29 @@ func TestWalkerMechanismAMultiDeviceSixRoutersAndAuthoritativeCollection(t *test
 	if res.Status != RunStatusCompleted {
 		t.Fatalf("status = %q, want completed", res.Status)
 	}
-
-	wantSlugs := []string{"rr1", "rr2", "leaf1", "leaf2", "leaf3", "leaf4"}
-	if !slices.Equal(renderedSlugs, wantSlugs) {
-		t.Errorf("renderedSlugs = %v, want %v", renderedSlugs, wantSlugs)
+	if renderCalls != 1 {
+		t.Fatalf("renderCalls = %d, want 1 (passada única para todos os 6 dispositivos)", renderCalls)
 	}
-	for i := 1; i < len(renderSystemPrompts); i++ {
-		if renderSystemPrompts[i] != renderSystemPrompts[0] {
-			t.Errorf("SystemPrompt divergiu entre dispositivo 0 e %d", i)
+	for _, want := range []string{"`rr1/frr.conf`", "`rr1/daemons`", "`rr2/frr.conf`", "`rr2/daemons`", "`leaf4/frr.conf`"} {
+		if !strings.Contains(renderSystemPrompt, want) {
+			t.Errorf("render SystemPrompt faltando contrato de saída %q", want)
+		}
+	}
+	for _, want := range []string{"### rr1/frr.conf", "### leaf4/frr.conf"} {
+		if !strings.Contains(renderUserPrompt, want) {
+			t.Errorf("render UserPrompt faltando plano completo %q", want)
 		}
 	}
 
 	wantOnStage := []string{
 		StageIntent, StageEvidence, StagePlan,
-		"04-render — rr1, 1/6",
-		"04-render — rr2, 2/6",
-		"04-render — leaf1, 3/6",
-		"04-render — leaf2, 4/6",
-		"04-render — leaf3, 5/6",
-		"04-render — leaf4, 6/6",
-		StageValidate, StageReview,
+		StageRender, StageValidate, StageReview,
 	}
 	if !slices.Equal(stagesVisited, wantOnStage) {
 		t.Errorf("OnStage = %v, want %v", stagesVisited, wantOnStage)
 	}
 
-	wantLabels := []string{
-		"04-render (rr1)", "04-render (rr2)", "04-render (leaf1)",
-		"04-render (leaf2)", "04-render (leaf3)", "04-render (leaf4)",
-		StageReview,
-	}
+	wantLabels := []string{StageRender, StageReview}
 	var gotLabels []string
 	for _, ts := range res.Thinking {
 		gotLabels = append(gotLabels, ts.Label)
@@ -1461,177 +1443,104 @@ func TestWalkerSlidingWindowCapsMessagesAtFour(t *testing.T) {
 		t.Errorf("executeLLMStage sliding window counts = %v, want %v", intentMsgCounts, wantCounts)
 	}
 	if !slices.Equal(renderMsgCounts, wantCounts) {
-		t.Errorf("executeRenderDevice sliding window counts = %v, want %v", renderMsgCounts, wantCounts)
+		t.Errorf("runRenderPass sliding window counts = %v, want %v", renderMsgCounts, wantCounts)
 	}
 }
 
-func TestWalkerSurgicalRetryAndGlobalFallback(t *testing.T) {
-	t.Run("re-renderiza apenas dispositivo com SeverityError e ignora warning-only", func(t *testing.T) {
-		ag, run := setupRealBuilderEnv(t)
+func TestWalkerMultiDeviceValidationRetrySinglePass(t *testing.T) {
+	ag, run := setupRealBuilderEnv(t)
 
-		renderCounts := map[string]int{}
-		var leaf2RetryPrompt string
-		var onStageEvents []string
-		validatePassNum := 0
+	renderCalls := 0
+	var retryUserPrompt string
+	var onStageEvents []string
+	validatePassNum := 0
 
-		llm := func(_ context.Context, msgs []StageMessage) (StageLLMResponse, error) {
-			sys := msgs[0].Content
-			usr := msgs[1].Content
-			switch {
-			case strings.Contains(sys, "# Intent"):
-				return StageLLMResponse{Text: wrapArtifacts(map[string]string{"brief.json": testMulti6Brief, "questions.md": ""})}, nil
-			case strings.Contains(sys, "# Plan"):
-				return StageLLMResponse{Text: wrapArtifacts(map[string]string{"plan.md": testMulti6Plan, "example.md": testExampleValid})}, nil
-			case strings.Contains(sys, "# Render"):
-				slug := extractTargetSlugFromPrompt(usr)
-				renderCounts[slug]++
-				if slug == "leaf2" && renderCounts[slug] == 2 {
-					leaf2RetryPrompt = usr
-				}
-				files := map[string]string{"frr.conf": makeMultiDeviceFRR(slug)}
-				if slug == "rr1" || slug == "rr2" {
-					files["daemons"] = testMultiDaemons
-				}
-				return StageLLMResponse{Text: wrapArtifacts(files)}, nil
-			case strings.Contains(sys, "# Review"):
-				return StageLLMResponse{Text: wrapArtifacts(map[string]string{"review.md": testReviewValid, "README.md": testMulti6Readme})}, nil
-			default:
-				return StageLLMResponse{}, fmt.Errorf("inesperado")
+	llm := func(_ context.Context, msgs []StageMessage) (StageLLMResponse, error) {
+		sys := msgs[0].Content
+		usr := msgs[1].Content
+		switch {
+		case strings.Contains(sys, "# Intent"):
+			return StageLLMResponse{Text: wrapArtifacts(map[string]string{"brief.json": testMulti6Brief, "questions.md": ""})}, nil
+		case strings.Contains(sys, "# Plan"):
+			return StageLLMResponse{Text: wrapArtifacts(map[string]string{"plan.md": testMulti6Plan, "example.md": testExampleValid})}, nil
+		case strings.Contains(sys, "# Render"):
+			renderCalls++
+			if renderCalls == 2 {
+				retryUserPrompt = usr
 			}
+			return StageLLMResponse{Text: wrapArtifacts(makeMulti6RenderFiles())}, nil
+		case strings.Contains(sys, "# Review"):
+			return StageLLMResponse{Text: wrapArtifacts(map[string]string{"review.md": testReviewValid, "README.md": testMulti6Readme})}, nil
+		default:
+			return StageLLMResponse{}, fmt.Errorf("inesperado")
 		}
+	}
 
-		valRunner := func(_ context.Context, r *RunStore, _ ValidateOptions) (*ValidateOutcome, error) {
-			validatePassNum++
-			if validatePassNum == 1 {
-				rep := ValidationReport{
-					Pass: false,
-					Mode: ValidateModeStatic,
-					Findings: []validate.Finding{
-						{Severity: validate.SeverityWarning, File: "leaf1/frr.conf", Rule: "warn.only", Message: "aviso inofensivo"},
-						{Severity: validate.SeverityError, File: "leaf2/frr.conf", Rule: "static.bad", Message: "erro no leaf2"},
-					},
-				}
-				raw, _ := jsonMarshalHelper(rep)
-				_, _ = r.WriteArtifact(StageValidate, "report.json", raw)
-				return &ValidateOutcome{Report: rep}, nil
+	valRunner := func(_ context.Context, r *RunStore, _ ValidateOptions) (*ValidateOutcome, error) {
+		validatePassNum++
+		if validatePassNum == 1 {
+			rep := ValidationReport{
+				Pass: false,
+				Mode: ValidateModeStatic,
+				Findings: []validate.Finding{
+					{Severity: validate.SeverityWarning, File: "leaf1/frr.conf", Rule: "warn.only", Message: "aviso inofensivo"},
+					{Severity: validate.SeverityError, File: "leaf2/frr.conf", Rule: "static.bad", Message: "erro no leaf2"},
+				},
 			}
-			rep := ValidationReport{Pass: true, Mode: ValidateModeStatic}
 			raw, _ := jsonMarshalHelper(rep)
 			_, _ = r.WriteArtifact(StageValidate, "report.json", raw)
 			return &ValidateOutcome{Report: rep}, nil
 		}
+		rep := ValidationReport{Pass: true, Mode: ValidateModeStatic}
+		raw, _ := jsonMarshalHelper(rep)
+		_, _ = r.WriteArtifact(StageValidate, "report.json", raw)
+		return &ValidateOutcome{Report: rep}, nil
+	}
 
-		w, err := NewWalker(WalkerConfig{
-			Agent:          ag,
-			Run:            run,
-			LLM:            llm,
-			Retriever:      fakeRetrieverOK(),
-			ValidateRunner: valRunner,
-			OnStage:        func(name string) { onStageEvents = append(onStageEvents, name) },
-		})
-		if err != nil {
-			t.Fatalf("NewWalker: %v", err)
-		}
-		if _, err := w.Start(context.Background(), StartRequest{Tech: "bgp", Request: "DC"}); err != nil {
-			t.Fatalf("Start: %v", err)
-		}
-		res, err := w.Resume(context.Background(), ResumeRequest{Action: ResumeActionApprove})
-		if err != nil {
-			t.Fatalf("Resume: %v", err)
-		}
-		if res.Status != RunStatusCompleted {
-			t.Fatalf("status = %q, want completed", res.Status)
-		}
-		for _, slug := range []string{"rr1", "rr2", "leaf1", "leaf3", "leaf4"} {
-			if renderCounts[slug] != 1 {
-				t.Errorf("dispositivo saudável %q foi renderizado %d vezes, want 1", slug, renderCounts[slug])
-			}
-		}
-		if renderCounts["leaf2"] != 2 {
-			t.Errorf("leaf2 renderCounts = %d, want 2", renderCounts["leaf2"])
-		}
-		if !strings.Contains(leaf2RetryPrompt, "static.bad") || strings.Contains(leaf2RetryPrompt, "warn.only") {
-			t.Errorf("leaf2 retry prompt deveria conter apenas findings de leaf2:\n%s", leaf2RetryPrompt)
-		}
-		if !slices.Contains(onStageEvents, "04-render — leaf2, 1/1") {
-			t.Errorf("OnStage não reportou progresso cirúrgico 1/1 para leaf2: %v", onStageEvents)
-		}
+	w, err := NewWalker(WalkerConfig{
+		Agent:          ag,
+		Run:            run,
+		LLM:            llm,
+		Retriever:      fakeRetrieverOK(),
+		ValidateRunner: valRunner,
+		OnStage:        func(name string) { onStageEvents = append(onStageEvents, name) },
 	})
-
-	t.Run("fallback para todos os dispositivos quando SeverityError tem File vazio", func(t *testing.T) {
-		ag, run := setupRealBuilderEnv(t)
-		renderCounts := map[string]int{}
-		validatePassNum := 0
-
-		llm := func(_ context.Context, msgs []StageMessage) (StageLLMResponse, error) {
-			sys := msgs[0].Content
-			usr := msgs[1].Content
-			switch {
-			case strings.Contains(sys, "# Intent"):
-				return StageLLMResponse{Text: wrapArtifacts(map[string]string{"brief.json": testMulti6Brief, "questions.md": ""})}, nil
-			case strings.Contains(sys, "# Plan"):
-				return StageLLMResponse{Text: wrapArtifacts(map[string]string{"plan.md": testMulti6Plan, "example.md": testExampleValid})}, nil
-			case strings.Contains(sys, "# Render"):
-				slug := extractTargetSlugFromPrompt(usr)
-				renderCounts[slug]++
-				files := map[string]string{"frr.conf": makeMultiDeviceFRR(slug)}
-				if slug == "rr1" || slug == "rr2" {
-					files["daemons"] = testMultiDaemons
-				}
-				return StageLLMResponse{Text: wrapArtifacts(files)}, nil
-			case strings.Contains(sys, "# Review"):
-				return StageLLMResponse{Text: wrapArtifacts(map[string]string{"review.md": testReviewValid, "README.md": testMulti6Readme})}, nil
-			default:
-				return StageLLMResponse{}, fmt.Errorf("inesperado")
-			}
+	if err != nil {
+		t.Fatalf("NewWalker: %v", err)
+	}
+	if _, err := w.Start(context.Background(), StartRequest{Tech: "bgp", Request: "DC"}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	res, err := w.Resume(context.Background(), ResumeRequest{Action: ResumeActionApprove})
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if res.Status != RunStatusCompleted {
+		t.Fatalf("status = %q, want completed", res.Status)
+	}
+	if renderCalls != 2 {
+		t.Errorf("renderCalls = %d, want 2 (1 passada inicial + 1 passada única de retry)", renderCalls)
+	}
+	for _, want := range []string{
+		"Retry only: ../04-render/",
+		"### rr1/frr.conf",
+		"### leaf2/frr.conf",
+		"   1 | frr defaults traditional",
+		`"rule": "static.bad"`,
+	} {
+		if !strings.Contains(retryUserPrompt, want) {
+			t.Errorf("retry UserPrompt faltando %q:\n%s", want, retryUserPrompt)
 		}
-
-		valRunner := func(_ context.Context, r *RunStore, _ ValidateOptions) (*ValidateOutcome, error) {
-			validatePassNum++
-			if validatePassNum == 1 {
-				rep := ValidationReport{
-					Pass: false,
-					Mode: ValidateModeStatic,
-					Findings: []validate.Finding{
-						{Severity: validate.SeverityError, File: "", Rule: "daemon.global", Message: "erro global sem arquivo"},
-					},
-				}
-				raw, _ := jsonMarshalHelper(rep)
-				_, _ = r.WriteArtifact(StageValidate, "report.json", raw)
-				return &ValidateOutcome{Report: rep}, nil
-			}
-			rep := ValidationReport{Pass: true, Mode: ValidateModeStatic}
-			raw, _ := jsonMarshalHelper(rep)
-			_, _ = r.WriteArtifact(StageValidate, "report.json", raw)
-			return &ValidateOutcome{Report: rep}, nil
-		}
-
-		w, err := NewWalker(WalkerConfig{
-			Agent:          ag,
-			Run:            run,
-			LLM:            llm,
-			Retriever:      fakeRetrieverOK(),
-			ValidateRunner: valRunner,
-		})
-		if err != nil {
-			t.Fatalf("NewWalker: %v", err)
-		}
-		if _, err := w.Start(context.Background(), StartRequest{Tech: "bgp", Request: "DC"}); err != nil {
-			t.Fatalf("Start: %v", err)
-		}
-		res, err := w.Resume(context.Background(), ResumeRequest{Action: ResumeActionApprove})
-		if err != nil {
-			t.Fatalf("Resume: %v", err)
-		}
-		if res.Status != RunStatusCompleted {
-			t.Fatalf("status = %q, want completed", res.Status)
-		}
-		for _, slug := range []string{"rr1", "rr2", "leaf1", "leaf2", "leaf3", "leaf4"} {
-			if renderCounts[slug] != 2 {
-				t.Errorf("fallback global deveria re-renderizar %q (2x), obteve %d", slug, renderCounts[slug])
-			}
-		}
-	})
+	}
+	wantStages := []string{
+		StageIntent, StageEvidence, StagePlan,
+		StageRender, StageValidate,
+		StageRender, StageValidate,
+		StageReview,
+	}
+	if !slices.Equal(onStageEvents, wantStages) {
+		t.Errorf("OnStage = %v, want %v", onStageEvents, wantStages)
+	}
 }
 
 func jsonMarshalHelper(v any) ([]byte, error) {
@@ -1842,12 +1751,13 @@ func TestWalkerFailedStageMetadataAndResumeActionRetryMatrix(t *testing.T) {
 	})
 }
 
-func TestWalkerPartialRenderReuseAndPlanHashReset(t *testing.T) {
+func TestWalkerRenderRetryResumeAndPlanHashReset(t *testing.T) {
 	ag, run := setupRealBuilderEnv(t)
 
-	failLeaf2 := true
-	var callOrder []string
-	var onStageEvents []string
+	failRound1 := true
+	validatePass := 0
+	renderCalls := 0
+	var lastRenderUserPrompt string
 
 	llm := func(_ context.Context, msgs []StageMessage) (StageLLMResponse, error) {
 		sys := msgs[0].Content
@@ -1858,16 +1768,12 @@ func TestWalkerPartialRenderReuseAndPlanHashReset(t *testing.T) {
 		case strings.Contains(sys, "# Plan"):
 			return StageLLMResponse{Text: wrapArtifacts(map[string]string{"plan.md": testMulti6Plan, "example.md": testExampleValid})}, nil
 		case strings.Contains(sys, "# Render"):
-			slug := extractTargetSlugFromPrompt(usr)
-			callOrder = append(callOrder, slug)
-			if slug == "leaf2" && failLeaf2 {
-				return StageLLMResponse{}, errors.New("connection reset on leaf2")
+			renderCalls++
+			lastRenderUserPrompt = usr
+			if renderCalls == 2 && failRound1 {
+				return StageLLMResponse{}, errors.New("connection reset on retry pass")
 			}
-			files := map[string]string{"frr.conf": makeMultiDeviceFRR(slug)}
-			if slug == "rr1" || slug == "rr2" {
-				files["daemons"] = testMultiDaemons
-			}
-			return StageLLMResponse{Text: wrapArtifacts(files)}, nil
+			return StageLLMResponse{Text: wrapArtifacts(makeMulti6RenderFiles())}, nil
 		case strings.Contains(sys, "# Review"):
 			return StageLLMResponse{Text: wrapArtifacts(map[string]string{"review.md": testReviewValid, "README.md": testMulti6Readme})}, nil
 		default:
@@ -1875,13 +1781,33 @@ func TestWalkerPartialRenderReuseAndPlanHashReset(t *testing.T) {
 		}
 	}
 
+	valRunner := func(_ context.Context, r *RunStore, opts ValidateOptions) (*ValidateOutcome, error) {
+		validatePass++
+		if validatePass == 1 {
+			rep := ValidationReport{
+				Pass:      false,
+				Mode:      ValidateModeStatic,
+				RoundTrip: opts.RoundTrip,
+				Findings: []validate.Finding{
+					{Severity: validate.SeverityError, File: "leaf2/frr.conf", Rule: "static.bad", Message: "erro no leaf2"},
+				},
+			}
+			raw, _ := jsonMarshalHelper(rep)
+			_, _ = r.WriteArtifact(StageValidate, "report.json", raw)
+			return &ValidateOutcome{Report: rep}, nil
+		}
+		rep := ValidationReport{Pass: true, Mode: ValidateModeStatic, RoundTrip: opts.RoundTrip}
+		raw, _ := jsonMarshalHelper(rep)
+		_, _ = r.WriteArtifact(StageValidate, "report.json", raw)
+		return &ValidateOutcome{Report: rep}, nil
+	}
+
 	w, err := NewWalker(WalkerConfig{
-		Agent:           ag,
-		Run:             run,
-		LLM:             llm,
-		Retriever:       fakeRetrieverOK(),
-		DaemonValidator: fakeDaemonOK(),
-		OnStage:         func(name string) { onStageEvents = append(onStageEvents, name) },
+		Agent:          ag,
+		Run:            run,
+		LLM:            llm,
+		Retriever:      fakeRetrieverOK(),
+		ValidateRunner: valRunner,
 	})
 	if err != nil {
 		t.Fatalf("NewWalker: %v", err)
@@ -1890,43 +1816,40 @@ func TestWalkerPartialRenderReuseAndPlanHashReset(t *testing.T) {
 	if _, err := w.Start(context.Background(), StartRequest{Tech: "bgp", Request: "DC"}); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	// Falha no 4º dispositivo (leaf2): rr1, rr2 e leaf1 devem ficar preservados.
+
+	// Falha de LLM na passada de correção (roundTrip == 1): artefatos do round 0 + report.json permanecem intactos.
 	_, err = w.Resume(context.Background(), ResumeRequest{Action: ResumeActionApprove})
 	var stErr *StageError
-	if !errors.As(err, &stErr) || stErr.Stage != StageRender || stErr.Device != "leaf2" || stErr.Kind != StageFailureLLM {
-		t.Fatalf("esperava StageError(04-render/leaf2/llm), obteve %v", err)
+	if !errors.As(err, &stErr) || stErr.Stage != StageRender || stErr.Kind != StageFailureLLM {
+		t.Fatalf("esperava StageError(04-render/llm), obteve %v", err)
 	}
 	st, err := run.LoadState()
 	if err != nil {
 		t.Fatalf("LoadState: %v", err)
 	}
-	wantCompleted := []string{"rr1", "rr2", "leaf1"}
-	if st.Status != RunStatusFailedStage || !slices.Equal(st.RenderCompletedDevices, wantCompleted) {
-		t.Fatalf("state após falha no 4º dispositivo: status=%q completed=%v, want %v", st.Status, st.RenderCompletedDevices, wantCompleted)
+	if st.Status != RunStatusFailedStage || st.CurrentStage != StageRender || st.RenderRetries != 1 {
+		t.Fatalf("state após falha no roundTrip 1: %+v", st)
 	}
 
-	// Cenário A: ResumeActionRetry com plan.md inalterado -> pula rr1, rr2, leaf1 e começa em leaf2 (1/3..3/3).
-	callOrder = nil
-	onStageEvents = nil
-	failLeaf2 = false
+	// Cenário A: ResumeActionRetry com plan.md inalterado -> retoma direto no roundTrip 1 com Retry only.
+	failRound1 = false
+	renderBefore := renderCalls
 	res, err := w.Resume(context.Background(), ResumeRequest{Action: ResumeActionRetry})
 	if err != nil || res.Status != RunStatusCompleted {
-		t.Fatalf("Resume(retry) parcial falhou: res=%+v err=%v", res, err)
+		t.Fatalf("Resume(retry) no roundTrip 1 falhou: res=%+v err=%v", res, err)
 	}
-	if !slices.Equal(callOrder, []string{"leaf2", "leaf3", "leaf4"}) {
-		t.Errorf("retry parcial deveria chamar apenas leaf2..leaf4, chamou %v", callOrder)
+	if renderCalls-renderBefore != 1 {
+		t.Errorf("esperava 1 única chamada de 04-render na retomada, obteve %d", renderCalls-renderBefore)
 	}
-	for _, want := range []string{"04-render — leaf2, 1/3", "04-render — leaf3, 2/3", "04-render — leaf4, 3/3"} {
-		if !slices.Contains(onStageEvents, want) {
-			t.Errorf("OnStage faltou %q em %v", want, onStageEvents)
-		}
+	if !strings.Contains(lastRenderUserPrompt, "Retry only: ../04-render/") || !strings.Contains(lastRenderUserPrompt, "static.bad") {
+		t.Errorf("retomada no roundTrip 1 deveria carregar Retry only e report.json:\n%s", lastRenderUserPrompt)
 	}
 
-	// Cenário B: Re-simula falha em leaf2, altera plan.md -> hash muda e re-renderiza todos os 6 do zero.
+	// Cenário B: Re-simula falha no roundTrip 1, altera plan.md -> hash muda e recomeça do roundTrip 0 sem Retry only.
 	st, _ = run.LoadState()
 	st.Status = RunStatusFailedStage
 	st.CurrentStage = StageRender
-	st.RenderCompletedDevices = []string{"rr1", "rr2", "leaf1"}
+	st.RenderRetries = 1
 	if err := run.SaveState(&st); err != nil {
 		t.Fatalf("SaveState: %v", err)
 	}
@@ -1934,13 +1857,19 @@ func TestWalkerPartialRenderReuseAndPlanHashReset(t *testing.T) {
 	if _, err := run.WriteArtifact(StagePlan, "plan.md", []byte(editedPlan)); err != nil {
 		t.Fatalf("WriteArtifact: %v", err)
 	}
-	callOrder = nil
+	renderBefore = renderCalls
 	res2, err := w.Resume(context.Background(), ResumeRequest{Action: ResumeActionRetry})
 	if err != nil || res2.Status != RunStatusCompleted {
 		t.Fatalf("Resume(retry) com plan.md alterado falhou: res=%+v err=%v", res2, err)
 	}
-	if !slices.Equal(callOrder, []string{"rr1", "rr2", "leaf1", "leaf2", "leaf3", "leaf4"}) {
-		t.Errorf("alteração em plan.md deveria re-renderizar todos os 6 dispositivos, chamou %v", callOrder)
+	if renderCalls-renderBefore != 1 {
+		t.Errorf("esperava 1 única chamada de 04-render após edição de plan.md, obteve %d", renderCalls-renderBefore)
+	}
+	if strings.Contains(lastRenderUserPrompt, "Retry only: ../04-render/") {
+		t.Errorf("edição de plan.md deveria reiniciar no roundTrip 0 sem Retry only")
+	}
+	if !strings.Contains(lastRenderUserPrompt, "BFD agressivo nos RRs.") {
+		t.Errorf("04-render não recebeu o plan.md editado")
 	}
 }
 

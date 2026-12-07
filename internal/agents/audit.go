@@ -971,32 +971,38 @@ func isPureRegressionLabelLine(line string) bool {
 
 var retryLinePrefixRE = regexp.MustCompile(`^\s*\d+\s*\|\s*`)
 
-// auditRenderDevice audita os artefatos nus emitidos para um único dispositivo
-// alvo no Stage 04-render, exigindo correspondência exata 1-para-1 com
-// target.Files.
-func auditRenderDevice(target DeviceRenderTarget, bareArtifacts map[string]string) []string {
+// auditRenderSpec audita todos os artefatos emitidos em passada única pelo
+// Stage 04-render, exigindo correspondência exata 1-para-1 com
+// spec.ExpectedPaths().
+func auditRenderSpec(spec PlanRenderSpec, artifacts map[string]string) []string {
 	var errs []string
 
-	expected := make(map[string]bool, len(target.Files))
-	for _, f := range target.Files {
-		expected[f] = true
-		if _, ok := bareArtifacts[f]; !ok {
-			errs = append(errs, fmt.Sprintf("artefato obrigatório %q ausente para o dispositivo alvo", f))
+	expectedList := spec.ExpectedPaths()
+	expected := make(map[string]bool, len(expectedList))
+	for _, p := range expectedList {
+		expected[p] = true
+		if _, ok := artifacts[p]; !ok {
+			errs = append(errs, fmt.Sprintf("artefato obrigatório %q ausente em 04-render", p))
 		}
 	}
 
-	names := make([]string, 0, len(bareArtifacts))
-	for name := range bareArtifacts {
+	names := make([]string, 0, len(artifacts))
+	for name := range artifacts {
 		names = append(names, name)
 	}
 	slices.Sort(names)
 
 	for _, name := range names {
 		if !expected[name] {
-			errs = append(errs, fmt.Sprintf("artefato extra não planejado %q (esperados apenas: %s)", name, strings.Join(target.Files, ", ")))
+			errs = append(errs, fmt.Sprintf("artefato extra não planejado %q (esperados apenas: %s)", name, strings.Join(expectedList, ", ")))
 			continue
 		}
-		errs = append(errs, auditRenderFileContent(name, name, normalizeLF(bareArtifacts[name]))...)
+		_, base, err := splitArtifactPath(name)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("caminho de artefato inválido %q: %v", name, err))
+			continue
+		}
+		errs = append(errs, auditRenderFileContent(name, base, normalizeLF(artifacts[name]))...)
 	}
 
 	return errs

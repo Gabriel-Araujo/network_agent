@@ -358,7 +358,7 @@ func DeriveEvidenceQueries(brief Brief, tech string) []rag.QuerySuggestion {
 func DefaultChunkRetriever(ctx context.Context, queries []rag.QuerySuggestion, filters rag.Filters) ([]rag.Chunk, error) {
 	dsn, embModel := env.LoadEnv()
 	if strings.TrimSpace(dsn) == "" {
-		return nil, fmt.Errorf("DATABASE_URL ausente — configure no .env ou no ambiente")
+		return nil, fmt.Errorf("DATABASE_URL ausente — configure em ~/.network_agent/.env, .env ou no ambiente")
 	}
 
 	embAgent, err := agentapi.ConnectEmbedAgent(embModel)

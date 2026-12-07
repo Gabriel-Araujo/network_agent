@@ -1074,16 +1074,15 @@ func TestClassifyTurnError(t *testing.T) {
 			forbidWhat:  []string{"provedor"},
 		},
 		{
-			name: "audit failure com device e com plano",
+			name: "audit failure em 04-render com plano",
 			cause: &agents.StageError{
 				Stage:       agents.StageRender,
-				Device:      "leaf2",
 				Kind:        agents.StageFailureAudit,
 				Recoverable: true,
 				HasPlan:     true,
 				Cause:       fmt.Errorf("%w: missing router bgp", agents.ErrStageAudit),
 			},
-			wantWhat:    "O Builder não concluiu o estágio 04-render (leaf2)",
+			wantWhat:    "O Builder não concluiu o estágio 04-render",
 			wantWhy:     "missing router bgp",
 			wantNextSub: []string{"tente novamente", "ajuste no plano", "cancelar"},
 			forbidWhat:  []string{"provedor"},
@@ -1102,16 +1101,15 @@ func TestClassifyTurnError(t *testing.T) {
 			wantNextSub: []string{"status"},
 		},
 		{
-			name: "llm failure em 04-render com device e plano",
+			name: "llm failure em 04-render com plano",
 			cause: &agents.StageError{
 				Stage:       agents.StageRender,
-				Device:      "rr1",
 				Kind:        agents.StageFailureLLM,
 				Recoverable: true,
 				HasPlan:     true,
 				Cause:       errors.New("connection refused"),
 			},
-			wantWhat:    "O provedor falhou durante o estágio 04-render (rr1) do Builder",
+			wantWhat:    "O provedor falhou durante o estágio 04-render do Builder",
 			wantWhy:     "connection refused",
 			wantNextSub: []string{"provedor", "tente novamente", "ajuste no plano", "cancelar"},
 		},
@@ -1146,13 +1144,12 @@ func TestClassifyTurnError(t *testing.T) {
 			name: "canceled stage",
 			cause: &agents.StageError{
 				Stage:       agents.StageRender,
-				Device:      "leaf3",
 				Kind:        agents.StageFailureCanceled,
 				Recoverable: true,
 				HasPlan:     true,
 				Cause:       context.Canceled,
 			},
-			wantWhat:    "Execução do estágio 04-render (leaf3) do Builder interrompida",
+			wantWhat:    "Execução do estágio 04-render do Builder interrompida",
 			wantWhy:     "context canceled",
 			wantNextSub: []string{"preservada", "tente novamente", "ajuste no plano", "cancelar"},
 		},
@@ -1230,7 +1227,6 @@ func TestRecordFailedTurnPreservesTelemetryAndGuardsWindow(t *testing.T) {
 
 	stageErr := &agents.StageError{
 		Stage:       agents.StageRender,
-		Device:      "leaf2",
 		Kind:        agents.StageFailureAudit,
 		Recoverable: true,
 		HasPlan:     true,
@@ -1245,7 +1241,7 @@ func TestRecordFailedTurnPreservesTelemetryAndGuardsWindow(t *testing.T) {
 	validUsage.JSON.OutputTokens = respjson.NewField("410")
 	validUsage.JSON.TotalTokens = respjson.NewField("3610")
 
-	thinking := []history.ThinkingSession{{Label: "04-render (leaf2)", Content: "verificando bgp"}}
+	thinking := []history.ThinkingSession{{Label: agents.StageRender, Content: "verificando bgp"}}
 	warnings := []string{"aviso prévio"}
 
 	t.Run("com uso válido preserva Subagent ElapsedMs Warnings Thinking Usage e Tokens", func(t *testing.T) {
@@ -1275,7 +1271,7 @@ func TestRecordFailedTurnPreservesTelemetryAndGuardsWindow(t *testing.T) {
 		if !slices.Equal(msg.Warnings, warnings) {
 			t.Errorf("Warnings = %v, want %v", msg.Warnings, warnings)
 		}
-		if len(msg.Thinking) != 1 || msg.Thinking[0].Label != "04-render (leaf2)" {
+		if len(msg.Thinking) != 1 || msg.Thinking[0].Label != agents.StageRender {
 			t.Errorf("Thinking = %+v, want preserved session", msg.Thinking)
 		}
 		if msg.Usage == nil {
@@ -1288,7 +1284,7 @@ func TestRecordFailedTurnPreservesTelemetryAndGuardsWindow(t *testing.T) {
 		if msg.Tokens != 410 {
 			t.Errorf("Tokens = %d, want 410", msg.Tokens)
 		}
-		if msg.Error.What != "O Builder não concluiu o estágio 04-render (leaf2)" {
+		if msg.Error.What != "O Builder não concluiu o estágio 04-render" {
 			t.Errorf("Error.What = %q", msg.Error.What)
 		}
 		// Em ProjectTranscript, Thinking é removido e a mensagem segue marcada

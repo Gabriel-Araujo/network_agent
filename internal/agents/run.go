@@ -89,24 +89,23 @@ type IntentTurn struct {
 
 // RunState é o estado persistido atomicamente em <run-tree>/run.json.
 type RunState struct {
-	RunID                  string           `json:"run_id"`
-	ConversationID         string           `json:"conversation_id"`
-	Tech                   string           `json:"tech"`
-	Status                 RunStatus        `json:"status"`
-	CurrentStage           string           `json:"current_stage"`
-	Checkpoint             string           `json:"checkpoint"`
-	RenderRetries          int              `json:"render_retries"`
-	LastError              string           `json:"last_error,omitempty"`
-	FailedKind             StageFailureKind `json:"failed_kind,omitempty"`
-	RenderPlanHash         string           `json:"render_plan_hash,omitempty"`
-	RenderCompletedDevices []string         `json:"render_completed_devices,omitempty"`
-	OriginalRequest        string           `json:"original_request"`
-	ConversationContext    string           `json:"conversation_context,omitempty"`
-	IntentHistory          []IntentTurn     `json:"intent_history,omitempty"`
-	RevisionHistory        []string         `json:"revision_history,omitempty"`
-	WorkspaceFiles         []string         `json:"workspace_files"`
-	CreatedAt              time.Time        `json:"created_at"`
-	UpdatedAt              time.Time        `json:"updated_at"`
+	RunID               string           `json:"run_id"`
+	ConversationID      string           `json:"conversation_id"`
+	Tech                string           `json:"tech"`
+	Status              RunStatus        `json:"status"`
+	CurrentStage        string           `json:"current_stage"`
+	Checkpoint          string           `json:"checkpoint"`
+	RenderRetries       int              `json:"render_retries"`
+	LastError           string           `json:"last_error,omitempty"`
+	FailedKind          StageFailureKind `json:"failed_kind,omitempty"`
+	RenderPlanHash      string           `json:"render_plan_hash,omitempty"`
+	OriginalRequest     string           `json:"original_request"`
+	ConversationContext string           `json:"conversation_context,omitempty"`
+	IntentHistory       []IntentTurn     `json:"intent_history,omitempty"`
+	RevisionHistory     []string         `json:"revision_history,omitempty"`
+	WorkspaceFiles      []string         `json:"workspace_files"`
+	CreatedAt           time.Time        `json:"created_at"`
+	UpdatedAt           time.Time        `json:"updated_at"`
 }
 
 // DefaultRunRoot devolve o diretório padrão da Run tree de um Agent sob
@@ -352,83 +351,6 @@ func (s *RunStore) ClearStage(stage string) error {
 	return nil
 }
 
-// WriteStageFiles valida todos os caminhos antes de gravar e escreve
-// atomicamente apenas o subconjunto `files` na pasta do Stage, sem apagar os
-// demais arquivos do Stage. Em caso de erro de I/O no meio da chamada, remove
-// apenas os arquivos recém-gravados nesta chamada (limpeza best-effort do
-// dispositivo atual, preservando dispositivos já gravados).
-func (s *RunStore) WriteStageFiles(stage string, files map[string][]byte) error {
-	stageDir, err := s.StageDir(stage)
-	if err != nil {
-		return err
-	}
-
-	names := make([]string, 0, len(files))
-	resolved := make(map[string]string, len(files))
-	for name := range files {
-		p, aErr := s.artifactPath(stage, name)
-		if aErr != nil {
-			return aErr
-		}
-		names = append(names, name)
-		resolved[name] = p
-	}
-	slices.Sort(names)
-
-	s.mux.Lock()
-	defer s.mux.Unlock()
-
-	written := make([]string, 0, len(names))
-	for _, name := range names {
-		dst := resolved[name]
-		if err := writeFileAtomic(dst, files[name]); err != nil {
-			for i := len(written) - 1; i >= 0; i-- {
-				p := written[i]
-				_ = os.Remove(p)
-				dir := filepath.Dir(p)
-				if dir != stageDir {
-					_ = os.Remove(dir)
-				}
-			}
-			return err
-		}
-		written = append(written, dst)
-	}
-	return nil
-}
-
-// RemoveStageFiles remove um subconjunto específico de arquivos de um Stage e
-// tenta remover o subdiretório `<slug>/` se ficar vazio.
-func (s *RunStore) RemoveStageFiles(stage string, names []string) error {
-	stageDir, err := s.StageDir(stage)
-	if err != nil {
-		return err
-	}
-
-	resolved := make([]string, 0, len(names))
-	for _, name := range names {
-		p, aErr := s.artifactPath(stage, name)
-		if aErr != nil {
-			return aErr
-		}
-		resolved = append(resolved, p)
-	}
-
-	s.mux.Lock()
-	defer s.mux.Unlock()
-
-	for _, p := range resolved {
-		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("agents: falha ao remover %s: %w", p, err)
-		}
-		dir := filepath.Dir(p)
-		if dir != stageDir {
-			_ = os.Remove(dir)
-		}
-	}
-	return nil
-}
-
 // ReadArtifact lê os bytes crus de um Artifact da Run tree.
 func (s *RunStore) ReadArtifact(stage, name string) ([]byte, error) {
 	path, err := s.artifactPath(stage, name)
@@ -540,9 +462,6 @@ func (s *RunStore) FormatStatus(agent *Agent) (string, error) {
 	}
 	if state.RenderRetries > 0 {
 		fmt.Fprintf(&b, "Round-trips render/validate: %d\n", state.RenderRetries)
-	}
-	if len(state.RenderCompletedDevices) > 0 && state.Status != RunStatusCompleted {
-		fmt.Fprintf(&b, "Dispositivos já renderizados: %s\n", strings.Join(state.RenderCompletedDevices, ", "))
 	}
 	if strings.TrimSpace(state.LastError) != "" {
 		fmt.Fprintf(&b, "Último erro: %s\n", strings.TrimSpace(state.LastError))

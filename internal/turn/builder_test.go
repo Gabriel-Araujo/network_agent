@@ -1126,7 +1126,7 @@ ibgp-route-reflector.md
 why: Multi-device iBGP route reflector topology.
 </artifact>`
 
-	multiRenderRR := `<artifact path="frr.conf">
+	multiRenderAll := `<artifact path="rr/frr.conf">
 frr defaults traditional
 hostname rr
 service integrated-vtysh-config
@@ -1143,12 +1143,11 @@ exit
 !
 end
 </artifact>
-<artifact path="daemons">
+<artifact path="rr/daemons">
 zebra=yes
 bgpd=yes
-</artifact>`
-
-	multiRenderC1 := `<artifact path="frr.conf">
+</artifact>
+<artifact path="c1/frr.conf">
 frr defaults traditional
 hostname c1
 service integrated-vtysh-config
@@ -1174,8 +1173,7 @@ end
 		stageResponses: []cannedStageResp{
 			{text: multiIntent, inputTokens: 600, outputTokens: 100},
 			{text: multiPlan, inputTokens: 900, outputTokens: 150},
-			{text: multiRenderRR, inputTokens: 1400, outputTokens: 150},
-			{text: multiRenderC1, inputTokens: 1400, outputTokens: 120},
+			{text: multiRenderAll, inputTokens: 1600, outputTokens: 270},
 			{text: multiReview, inputTokens: 1100, outputTokens: 160},
 		},
 	}
@@ -1212,13 +1210,13 @@ end
 		t.Errorf("ordem dos blocos não seguiu RenderedOrder (rr -> c1 -> README.md): rr=%d c1=%d readme=%d", idxRR, idxC1, idxReadme)
 	}
 
-	// Status multi-device por dispositivo.
-	for _, want := range []string{
-		"Builder: gerando configuração FRR (04-render — rr, 1/2)",
-		"Builder: gerando configuração FRR (04-render — c1, 2/2)",
-	} {
-		if !slices.Contains(statusLabels, want) {
-			t.Errorf("statusLabels faltou %q (got %v)", want, statusLabels)
+	// Status único de 04-render em passada única (sem sub-etapas por dispositivo).
+	if !slices.Contains(statusLabels, "Builder: gerando configuração FRR (04-render)") {
+		t.Errorf("statusLabels faltou status único de 04-render (got %v)", statusLabels)
+	}
+	for _, lbl := range statusLabels {
+		if strings.Contains(lbl, "04-render — ") {
+			t.Errorf("statusLabels não deveria conter progresso fragmentado por dispositivo: %q", lbl)
 		}
 	}
 

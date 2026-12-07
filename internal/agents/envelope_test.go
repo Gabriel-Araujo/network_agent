@@ -254,62 +254,88 @@ func TestNewResponsesLLMCallerNoSDKRetryAndStreamErrors(t *testing.T) {
 	})
 }
 
-func TestParseDeviceArtifactEnvelope(t *testing.T) {
-	t.Run("aceita nomes nus exatos em single-device e multi-device", func(t *testing.T) {
-		target := DeviceRenderTarget{Slug: "rr1", Files: []string{"frr.conf", "daemons"}}
-		raw := "<artifact path=\"frr.conf\">\nhostname rr1\n</artifact>\n<artifact path=\"daemons\">\nzebra=yes\nbgpd=yes\n</artifact>"
-		got, normOwn, err := ParseDeviceArtifactEnvelope(raw, target)
+func TestParseRenderArtifactEnvelope(t *testing.T) {
+	singleSpec := PlanRenderSpec{
+		IsMulti: false,
+		Targets: []DeviceRenderTarget{{Slug: "", Files: []string{"frr.conf", "daemons"}}},
+	}
+	multiSpec := PlanRenderSpec{
+		IsMulti: true,
+		Targets: []DeviceRenderTarget{
+			{Slug: "rr1", Files: []string{"frr.conf", "daemons"}},
+			{Slug: "leaf1", Files: []string{"frr.conf"}},
+		},
+	}
+
+	t.Run("aceita nomes nus exatos em single-device com normalização de ./", func(t *testing.T) {
+		raw := "<artifact path=\"./frr.conf\">\nhostname R1\n</artifact>\n<artifact path=\"daemons\">\nzebra=yes\nbgpd=yes\n</artifact>"
+		got, err := ParseRenderArtifactEnvelope(raw, singleSpec)
 		if err != nil {
-			t.Fatalf("ParseDeviceArtifactEnvelope: %v", err)
+			t.Fatalf("ParseRenderArtifactEnvelope(single): %v", err)
 		}
-		if normOwn {
-			t.Errorf("normalizedOwnSlug = true, want false")
-		}
-		if len(got) != 2 || got["frr.conf"] != "hostname rr1" || got["daemons"] != "zebra=yes\nbgpd=yes" {
+		if len(got) != 2 || got["frr.conf"] != "hostname R1" || got["daemons"] != "zebra=yes\nbgpd=yes" {
 			t.Errorf("got = %#v", got)
 		}
 	})
 
-	t.Run("tolerância cirúrgica normaliza <own-slug>/<base> para <base>", func(t *testing.T) {
-		target := DeviceRenderTarget{Slug: "leaf2", Files: []string{"frr.conf"}}
-		raw := "<artifact path=\"leaf2/frr.conf\">\nhostname leaf2\n</artifact>"
-		got, normOwn, err := ParseDeviceArtifactEnvelope(raw, target)
+	t.Run("aceita todos os dispositivos em passada única no modo multi-device", func(t *testing.T) {
+		raw := strings.Join([]string{
+			"<artifact path=\"rr1/frr.conf\">\nhostname rr1\n</artifact>",
+			"<artifact path=\"rr1/daemons\">\nzebra=yes\nbgpd=yes\n</artifact>",
+			"<artifact path=\"leaf1/frr.conf\">\nhostname leaf1\n</artifact>",
+		}, "\n")
+		got, err := ParseRenderArtifactEnvelope(raw, multiSpec)
 		if err != nil {
-			t.Fatalf("ParseDeviceArtifactEnvelope own-slug: %v", err)
+			t.Fatalf("ParseRenderArtifactEnvelope(multi): %v", err)
 		}
-		if !normOwn {
-			t.Errorf("normalizedOwnSlug = false, want true")
-		}
-		if got["frr.conf"] != "hostname leaf2" {
+		if len(got) != 3 || got["rr1/frr.conf"] != "hostname rr1" || got["rr1/daemons"] != "zebra=yes\nbgpd=yes" || got["leaf1/frr.conf"] != "hostname leaf1" {
 			t.Errorf("got = %#v", got)
 		}
 	})
 
-	t.Run("rejeita outro slug, maiúsculas no slug, single-device com subdir, README.md, extras e cercas", func(t *testing.T) {
-		multiTarget := DeviceRenderTarget{Slug: "rr1", Files: []string{"frr.conf"}}
-		singleTarget := DeviceRenderTarget{Slug: "", Files: []string{"frr.conf"}}
+	t.Run("rejeita nomes nus em multi-device, subdir em single-device, slug maiúsculo/extra, README.md, faltantes, cercas e duplicatas", func(t *testing.T) {
+		singleOnlyFRR := PlanRenderSpec{
+			IsMulti: false,
+			Targets: []DeviceRenderTarget{{Slug: "", Files: []string{"frr.conf"}}},
+		}
 
 		cases := []struct {
-			name   string
-			target DeviceRenderTarget
-			raw    string
+			name string
+			spec PlanRenderSpec
+			raw  string
 		}{
-			{"outro slug", multiTarget, "<artifact path=\"rr2/frr.conf\">\nhostname rr2\n</artifact>"},
-			{"slug maiúsculo", multiTarget, "<artifact path=\"RR1/frr.conf\">\nhostname rr1\n</artifact>"},
-			{"single com subdir", singleTarget, "<artifact path=\"r1/frr.conf\">\nhostname r1\n</artifact>"},
-			{"README.md extra", multiTarget, "<artifact path=\"frr.conf\">\nhostname rr1\n</artifact>\n<artifact path=\"README.md\">\n# Guia\n</artifact>"},
-			{"daemons não planejado", multiTarget, "<artifact path=\"frr.conf\">\nhostname rr1\n</artifact>\n<artifact path=\"daemons\">\nbgpd=yes\n</artifact>"},
-			{"daemons faltando", DeviceRenderTarget{Slug: "rr1", Files: []string{"frr.conf", "daemons"}}, "<artifact path=\"frr.conf\">\nhostname rr1\n</artifact>"},
-			{"cerca markdown", multiTarget, "<artifact path=\"frr.conf\">\n```conf\nhostname rr1\n```\n</artifact>"},
-			{"tag não fechada", multiTarget, "<artifact path=\"frr.conf\">\nhostname rr1"},
-			{"duplicado com own-slug", multiTarget, "<artifact path=\"frr.conf\">\na\n</artifact>\n<artifact path=\"rr1/frr.conf\">\nb\n</artifact>"},
+			{"nome nu em multi-device", multiSpec, "<artifact path=\"frr.conf\">\nhostname rr1\n</artifact>\n<artifact path=\"rr1/daemons\">\nbgpd=yes\n</artifact>\n<artifact path=\"leaf1/frr.conf\">\nhostname leaf1\n</artifact>"},
+			{"slug desconhecido", multiSpec, "<artifact path=\"rr1/frr.conf\">\nhostname rr1\n</artifact>\n<artifact path=\"rr1/daemons\">\nbgpd=yes\n</artifact>\n<artifact path=\"leaf1/frr.conf\">\nhostname leaf1\n</artifact>\n<artifact path=\"rr2/frr.conf\">\nhostname rr2\n</artifact>"},
+			{"slug maiúsculo", multiSpec, "<artifact path=\"RR1/frr.conf\">\nhostname rr1\n</artifact>\n<artifact path=\"rr1/daemons\">\nbgpd=yes\n</artifact>\n<artifact path=\"leaf1/frr.conf\">\nhostname leaf1\n</artifact>"},
+			{"single com subdir", singleOnlyFRR, "<artifact path=\"r1/frr.conf\">\nhostname r1\n</artifact>"},
+			{"README.md extra", singleOnlyFRR, "<artifact path=\"frr.conf\">\nhostname r1\n</artifact>\n<artifact path=\"README.md\">\n# Guia\n</artifact>"},
+			{"daemons não planejado", multiSpec, "<artifact path=\"rr1/frr.conf\">\nhostname rr1\n</artifact>\n<artifact path=\"rr1/daemons\">\nbgpd=yes\n</artifact>\n<artifact path=\"leaf1/frr.conf\">\nhostname leaf1\n</artifact>\n<artifact path=\"leaf1/daemons\">\nbgpd=yes\n</artifact>"},
+			{"dispositivo faltando", multiSpec, "<artifact path=\"rr1/frr.conf\">\nhostname rr1\n</artifact>\n<artifact path=\"rr1/daemons\">\nbgpd=yes\n</artifact>"},
+			{"cerca markdown", singleOnlyFRR, "<artifact path=\"frr.conf\">\n```conf\nhostname r1\n```\n</artifact>"},
+			{"tag não fechada", singleOnlyFRR, "<artifact path=\"frr.conf\">\nhostname r1"},
+			{"duplicado com ./", singleOnlyFRR, "<artifact path=\"frr.conf\">\na\n</artifact>\n<artifact path=\"./frr.conf\">\nb\n</artifact>"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				if _, _, err := ParseDeviceArtifactEnvelope(tc.raw, tc.target); !errors.Is(err, ErrEnvelopeParse) {
-					t.Errorf("ParseDeviceArtifactEnvelope(%s) err = %v, want ErrEnvelopeParse", tc.name, err)
+				if _, err := ParseRenderArtifactEnvelope(tc.raw, tc.spec); !errors.Is(err, ErrEnvelopeParse) {
+					t.Errorf("ParseRenderArtifactEnvelope(%s) err = %v, want ErrEnvelopeParse", tc.name, err)
 				}
 			})
+		}
+	})
+
+	t.Run("FormatRenderOutputContract e FormatRenderCorrectionPrompt listam caminhos fechados", func(t *testing.T) {
+		contract := FormatRenderOutputContract(multiSpec, "- Extra retry note")
+		for _, want := range []string{"`rr1/frr.conf`", "`rr1/daemons`", "`leaf1/frr.conf`", "Multi-device layout", "- Extra retry note"} {
+			if !strings.Contains(contract, want) {
+				t.Errorf("FormatRenderOutputContract faltou %q:\n%s", want, contract)
+			}
+		}
+		corr := FormatRenderCorrectionPrompt(ErrEnvelopeParse, []string{"missing leaf1/frr.conf"}, multiSpec)
+		for _, want := range []string{"rr1/frr.conf, rr1/daemons, leaf1/frr.conf", "missing leaf1/frr.conf", "README.md"} {
+			if !strings.Contains(corr, want) {
+				t.Errorf("FormatRenderCorrectionPrompt faltou %q:\n%s", want, corr)
+			}
 		}
 	})
 
